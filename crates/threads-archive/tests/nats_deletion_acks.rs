@@ -448,8 +448,14 @@ async fn an_unacknowledged_removal_is_published_again_until_knowledge_acknowledg
         copies.iter().all(|copy| copy == &copies[0]),
         "every copy has the same Nats-Msg-Id and the same bytes"
     );
-    let (acknowledged, _, resend_count, published) = row_state(harness.database(), id).await;
-    assert!(!acknowledged && published && resend_count >= 1);
+    // The pump records a republish only after the broker acknowledged it, so the second copy can
+    // be in the stream before `resend_count` moves. Wait for the row instead of reading it once.
+    wait_for("the republish to be recorded", async || {
+        let (acknowledged, _, resend_count, published) = row_state(harness.database(), id).await;
+        assert!(!acknowledged, "no acknowledgement was sent yet");
+        published && resend_count >= 1
+    })
+    .await;
 
     eprintln!("transcript: Knowledge acknowledges the removal as applied");
     let sequence = harness
