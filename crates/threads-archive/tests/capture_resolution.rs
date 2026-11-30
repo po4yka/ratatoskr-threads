@@ -109,7 +109,7 @@ async fn terminal_reports(pool: &PgPool) -> Vec<serde_json::Value> {
 }
 
 #[expect(clippy::expect_used, reason = "test helper: an unanswered query fails")]
-async fn scalar_count(pool: &PgPool, sql: &str) -> i64 {
+async fn scalar_count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql)
         .fetch_one(pool)
         .await

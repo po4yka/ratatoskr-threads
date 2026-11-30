@@ -25,25 +25,30 @@ ratatoskr-identifiers         = { git = "https://github.com/po4yka/ratatoskr-con
 ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "1756034314a15d3a83d5c7d15b172da502990e98" }
 
 # ---- async runtime and HTTP ----
-tokio      = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio      = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 axum       = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
-async-nats    = "0.50.0"
+async-nats    = "0.53.0"
 nkeys         = "0.4.5"
 futures-util = "0.3.34"
 tower      = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
-reqwest    = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+# `rustls-no-provider`: the `rustls` feature of reqwest 0.13 brings aws-lc-rs, whose licence set
+# this repository does not admit. The client installs the ring provider of `rustls` below and keeps
+# reqwest's platform certificate verifier.
+reqwest    = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls-no-provider"] }
+rustls     = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 # ---- persistence ----
 # No `migrate` feature: the schema is one file, `include_str!`d into the binary by
 # `ratatoskr-threads-archive`, so a deployment cannot drift from its schema and there is no
 # ledger to record.
-sqlx = { version = "0.8.6", default-features = false, features = [
+sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls-ring",
     "postgres",
     "uuid",
     "chrono",
+    "json",
 ] }
 
 # ---- configuration and secrets ----
@@ -66,15 +71,15 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 # ---- identifiers ----
 # `v7` because ratatoskr-contracts mints UUIDv7 for internally minted identity, and the database
 # stores the same bytes; schema.sql deliberately carries no id DEFAULT that could produce v4.
-uuid = { version = "1.24.1", features = ["v5", "v7"] }
+uuid = { version = "1.29.3", features = ["v5", "v7"] }
 
 # ---- serialization and errors ----
 serde      = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-thiserror  = "2.0.20"
-sha2       = "0.10.9"
+thiserror  = "2.0.21"
+sha2       = "0.11.2"
 oem_cp = { version = "2.1.2", default-features = false }
-zip        = { version = "9.0.0", default-features = false, features = ["deflate"] }
+zip        = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code                   = "forbid"

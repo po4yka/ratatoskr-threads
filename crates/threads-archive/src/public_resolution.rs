@@ -452,6 +452,25 @@ const MAX_OEMBED_RESPONSE_BYTES_U64: u64 = 256 * 1024;
 const OEMBED_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const OEMBED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The one client shape of the oEmbed surface: no redirects, bounded connect and request times.
+///
+/// reqwest is built with `rustls-no-provider`, so a process-wide `rustls` crypto provider must be
+/// installed before a client is built, or `build` panics. This workspace compiles only the ring
+/// provider; certificates are still checked by reqwest's platform verifier.
+fn oembed_client_builder() -> reqwest::ClientBuilder {
+    // An `Err` only reports that a provider is already installed, which is all the client needs.
+    if rustls::crypto::ring::default_provider()
+        .install_default()
+        .is_err()
+    {
+        tracing::debug!("a rustls crypto provider was already installed");
+    }
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(OEMBED_CONNECT_TIMEOUT)
+        .timeout(OEMBED_REQUEST_TIMEOUT)
+}
+
 /// A response from the only supported public resolution surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicObservation {
@@ -481,10 +500,7 @@ impl ApprovedOembedClient {
         if !approved_endpoint(&endpoint) {
             return Err(PublicResolutionError::UnsupportedEndpoint);
         }
-        let client = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(OEMBED_CONNECT_TIMEOUT)
-            .timeout(OEMBED_REQUEST_TIMEOUT)
+        let client = oembed_client_builder()
             .build()
             .map_err(|_| PublicResolutionError::Network)?;
         Ok(Self { client, endpoint })
@@ -507,10 +523,7 @@ impl ApprovedOembedClient {
         {
             return Err(PublicResolutionError::UnsupportedEndpoint);
         }
-        let client = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(OEMBED_CONNECT_TIMEOUT)
-            .timeout(OEMBED_REQUEST_TIMEOUT)
+        let client = oembed_client_builder()
             .build()
             .map_err(|_| PublicResolutionError::Network)?;
         Ok(Self { client, endpoint })
