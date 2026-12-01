@@ -15,6 +15,7 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -452,23 +453,42 @@ const MAX_OEMBED_RESPONSE_BYTES_U64: u64 = 256 * 1024;
 const OEMBED_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const OEMBED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The one client shape of the oEmbed surface: no redirects, bounded connect and request times.
+/// Builds the one client shape of the oEmbed surface: no redirects, bounded connect and request
+/// times.
 ///
-/// reqwest is built with `rustls-no-provider`, so a process-wide `rustls` crypto provider must be
-/// installed before a client is built, or `build` panics. This workspace compiles only the ring
-/// provider; certificates are still checked by reqwest's platform verifier.
-fn oembed_client_builder() -> reqwest::ClientBuilder {
-    // An `Err` only reports that a provider is already installed, which is all the client needs.
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        tracing::debug!("a rustls crypto provider was already installed");
-    }
-    reqwest::Client::builder()
+/// reqwest is built with `rustls-no-provider`: its `rustls` feature brings aws-lc-rs, whose licence
+/// `deny.toml` does not allow, and without a provider reqwest panics when it builds a client. The
+/// client therefore gets a complete rustls configuration of its own: the `ring` provider and the
+/// compiled-in `webpki-roots` trust anchors. It installs no process-wide provider and does not read
+/// the host certificate store. TLS options set on the builder (`min_tls_version`, extra roots,
+/// `danger_*`) have no effect, because reqwest applies them only to a configuration it builds.
+///
+/// Returns `None` when the TLS configuration or the client cannot be built; callers map that to
+/// their own redacted error.
+fn build_oembed_client() -> Option<reqwest::Client> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // This workspace enables HTTP/1 only, so the client offers only HTTP/1.1.
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one sanctioned construction site; it supplies the TLS configuration"
+    )]
+    let builder = reqwest::Client::builder();
+    builder
+        .tls_backend_preconfigured(tls)
         .redirect(Policy::none())
         .connect_timeout(OEMBED_CONNECT_TIMEOUT)
         .timeout(OEMBED_REQUEST_TIMEOUT)
+        .build()
+        .ok()
 }
 
 /// A response from the only supported public resolution surface.
@@ -500,9 +520,7 @@ impl ApprovedOembedClient {
         if !approved_endpoint(&endpoint) {
             return Err(PublicResolutionError::UnsupportedEndpoint);
         }
-        let client = oembed_client_builder()
-            .build()
-            .map_err(|_| PublicResolutionError::Network)?;
+        let client = build_oembed_client().ok_or(PublicResolutionError::Network)?;
         Ok(Self { client, endpoint })
     }
 
@@ -523,9 +541,7 @@ impl ApprovedOembedClient {
         {
             return Err(PublicResolutionError::UnsupportedEndpoint);
         }
-        let client = oembed_client_builder()
-            .build()
-            .map_err(|_| PublicResolutionError::Network)?;
+        let client = build_oembed_client().ok_or(PublicResolutionError::Network)?;
         Ok(Self { client, endpoint })
     }
 
