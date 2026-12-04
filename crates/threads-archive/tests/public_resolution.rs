@@ -202,6 +202,75 @@ async fn persists_first_class_relations_and_rejects_cycles_atomically() {
         .expect("raw fixture directory cleans up");
 }
 
+/// The single-`bigint` advisory-lock keys the other Ratatoskr services hold, as surveyed across the
+/// fleet on 2026-12-04. All services share one database, so a service that holds one of these keys
+/// must not stop this one from recording a relation graph.
+const OTHER_SERVICES_LOCK_KEYS: [i64; 14] = [
+    0x7261_7461_736b_7201,     // platform schema
+    0x7261_7461_736b_7202,     // extractor schema
+    0x7261_7461_736b_7203,     // github schema
+    0x7261_7461_736b_7204,     // knowledge schema
+    0x7261_7461_736b_7205,     // instagram schema
+    0x7261_7461_6368_6101,     // chatgpt schema
+    0x7261_7461_636c_6101,     // claude schema
+    0x7261_7461_7465_6c01,     // telegram schema
+    0x7261_7461_7369_7401,     // sites schema
+    0x7261_7461_6e6f_7401,     // notes schema
+    0x7261_7461_7661_7501,     // vault schema
+    0x7261_7461_7661_7504,     // vault mirror lifecycle
+    0x596f_7574_7562_654d,     // extractor media budget
+    6_941_023_317_588_530_517, // x schema
+];
+
+/// Another service that holds its own advisory-lock key does not block a relation observation.
+#[tokio::test]
+async fn another_services_advisory_lock_does_not_block_relations() {
+    let database = TestDatabase::create().await.expect("a disposable database");
+    let (raw_objects, raw_root) = raw_objects();
+    let store = PublicResolutionStore::new(&database.database, raw_objects);
+    let child_capture = capture(&database, "child").await;
+
+    // A separate session in the same database holds every other service's key, the way a
+    // neighbour's long `apply_schema` would. Advisory locks are scoped to a database, so the keys
+    // must be held in the one this test records into.
+    let admin_url = ratatoskr_threads_archive::test_support::admin_url();
+    let (server, _) = admin_url
+        .rsplit_once('/')
+        .expect("the test database URL names a database");
+    let neighbour = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{server}/{}", database.name()))
+        .await
+        .expect("the disposable database is connectable");
+    let mut held = neighbour.acquire().await.expect("a connection is free");
+    sqlx::query("select pg_advisory_lock(key) from unnest($1::bigint[]) as key")
+        .bind(OTHER_SERVICES_LOCK_KEYS.as_slice())
+        .execute(&mut *held)
+        .await
+        .expect("the neighbour takes its keys");
+
+    let recorded = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.record(
+            child_capture,
+            &post("child", vec![edge("child", "reply", "parent")]),
+            b"child",
+        ),
+    )
+    .await;
+
+    drop(held);
+    neighbour.close().await;
+    database.cleanup().await.expect("cleanup succeeds");
+    tokio::fs::remove_dir_all(raw_root)
+        .await
+        .expect("raw fixture directory cleans up");
+
+    recorded
+        .expect("recording relations must not wait on another service's advisory-lock key")
+        .expect("the child and its relation store");
+}
+
 fn raw_objects() -> (RawObjectStore, PathBuf) {
     let root = std::env::temp_dir().join(format!("ratatoskr-threads-raw-{}", Uuid::now_v7()));
     (RawObjectStore::new(root.clone()), root)

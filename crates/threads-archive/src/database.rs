@@ -4,8 +4,10 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 const SCHEMA: &str = include_str!("../../../schema.sql");
-// "ratatoskr" in hexadecimal prefixes the fleet's per-repository schema locks;
-// ordinal 06 belongs to this repository.
+// The ASCII of `rataskr` followed by the ordinal 06. All services share one
+// database, so this key must differ from every other service's advisory-lock
+// key; Claude held the same key until 2026-12-04 and now holds its own. The
+// relation lock in `public_resolution.rs` lists the keys the fleet held then.
 const SCHEMA_LOCK: i64 = 0x7261_7461_736b_7206;
 
 /// Archive persistence failure with no connection details.
