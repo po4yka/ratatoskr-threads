@@ -19,16 +19,16 @@ ratatoskr-threads-archive           = { version = "=0.1.0", path = "crates/threa
 # The social-source and event-envelope wire contracts are pinned to the accepted
 # producer/Knowledge boundary revision. The full revision, rather than the
 # transport URL, is the compatibility guarantee until registry publication.
-ratatoskr-social-contracts    = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
-ratatoskr-event-envelope      = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
-ratatoskr-identifiers         = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
-ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
+ratatoskr-social-contracts    = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
+ratatoskr-event-envelope      = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
+ratatoskr-identifiers         = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
+ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
 
 # ---- async runtime and HTTP ----
-tokio      = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio      = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 axum       = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 async-nats    = "0.53.0"
-nkeys         = "0.4.5"
+nkeys         = "0.6.0"
 futures-util = "0.3.34"
 tower      = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
@@ -37,7 +37,8 @@ http-body-util = "0.1.5"
 # the ring provider and the bundled webpki roots (not the host certificate store). It installs no
 # process-wide provider.
 reqwest      = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls-no-provider"] }
-rustls       = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# Held at 0.23.47: rustls 0.23.48+ deprecates crypto::ring::default_provider, which the oEmbed client calls; moving to aws-lc-rs is an owner decision.
+rustls       = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"
 
 # ---- persistence ----
@@ -57,18 +58,18 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 secrecy = "0.10.3"
 # Fleet OAuth envelope: AES-256-GCM with explicit key generation and fresh nonces.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 
 # ---- telemetry ----
-tracing                     = "0.1.44"
-tracing-subscriber          = { version = "0.3.23", default-features = false, features = ["std", "registry", "env-filter", "fmt", "json"] }
-metrics                     = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+tracing                     = "0.1.45"
+tracing-subscriber          = { version = "0.3.24", default-features = false, features = ["std", "registry", "env-filter", "fmt", "json"] }
+metrics                     = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 
 # ---- time ----
 # `clock` + `std` only: `timestamptz` maps to `DateTime<Utc>` through sqlx's
 # `chrono` feature; later OAuth expiry work reuses the same mapping.
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 
 # ---- identifiers ----
 # `v7` because ratatoskr-contracts mints UUIDv7 for internally minted identity, and the database
@@ -76,7 +77,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 uuid = { version = "1.29.3", features = ["v5", "v7"] }
 
 # ---- serialization and errors ----
-serde      = { version = "1.0.229", features = ["derive"] }
+serde      = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror  = "2.0.21"
 sha2       = "0.11.3"
