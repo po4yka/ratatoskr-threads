@@ -467,9 +467,9 @@ const OEMBED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Builds the one client shape of the oEmbed surface: no redirects, bounded connect and request
 /// times.
 ///
-/// reqwest is built with `rustls-no-provider`: its `rustls` feature brings aws-lc-rs, whose licence
-/// `deny.toml` does not allow, and without a provider reqwest panics when it builds a client. The
-/// client therefore gets a complete rustls configuration of its own: the `ring` provider and the
+/// reqwest is built with `rustls-no-provider`, and without a provider reqwest panics when it builds
+/// a client. The
+/// client therefore gets a complete rustls configuration of its own: the `aws-lc-rs` provider and the
 /// compiled-in `webpki-roots` trust anchors. It installs no process-wide provider and does not read
 /// the host certificate store. TLS options set on the builder (`min_tls_version`, extra roots,
 /// `danger_*`) have no effect, because reqwest applies them only to a configuration it builds.
@@ -477,7 +477,7 @@ const OEMBED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Returns `None` when the TLS configuration or the client cannot be built; callers map that to
 /// their own redacted error.
 fn build_oembed_client() -> Option<reqwest::Client> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
