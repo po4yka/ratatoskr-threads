@@ -61,11 +61,11 @@ Relations are directed edges from the referencing post (reply, quote, or repost)
 2. **Provider-id targeting.** Targets are always named by the target's stable provider external id, whether or not the target has been resolved into a local source record.
 3. **Unresolved targets survive.** An unavailable parent does not invalidate the captured child: `RelationTarget::Unresolved` carries whatever evidence the referencing post exposed (provider id, permalink) and synthesizes nothing.
 
-Gap: `post_relations` rows reference local `posts` rows through foreign keys, so storing an unresolved edge needs a representation chosen by plan item 4 (relation graph normalization). This change delivers the typed contract, not the storage.
+Storage: `post_relations` names an unresolved target by `target_provider_post_id` and, where the evidence has one, `target_permalink`, so an edge survives without a local `posts` row for its target.
 
 ## Alignment review: `ratatoskr-social-contracts`
 
-Published social contracts are consumed directly from exact revision `9a9cdead0c689b946a52648eb76cc40158bd3c7b`, including the envelope and identifier types. Publication never mirrors wire payload structs locally.
+Published social contracts are consumed directly from the exact revision that `Cargo.toml` pins, including the envelope and identifier types. Publication never mirrors wire payload structs locally.
 
 | Contract concept | Local counterpart | Verdict |
 |---|---|---|

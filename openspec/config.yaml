@@ -6,11 +6,11 @@ references:
 context: |
   `ratatoskr-threads` — The Threads account and capture bounded context. It combines official user-authorised account capabilities with explicit capture of public posts, official public representations and versioned Data Export imports.
 
-  Stack: Rust/Tokio, Reqwest/Rustls, OAuth, SQLx/PostgreSQL, safe archive import, BlobStore, NATS, provider fixtures and WireMock, tracing, testcontainers.
+  Stack: Rust/Tokio, Reqwest/Rustls, OAuth, SQLx/PostgreSQL, safe archive import, BlobStore, NATS, recorded provider fixtures and a fake oEmbed server, tracing.
 
-  Implementation plan item 1 exists: a Rust/Tokio service with strict typed configuration, structured telemetry, operator health routes, typed errors, and the first-version `threads_archive` schema applied at startup. Account OAuth, capture intake and resolution, public oEmbed, Data Export import, and eventing are still intent only; a change here plans the next behaviour.
+  Implementation plan items 1-9 are implemented. The `ratatoskr-threads-archive` service runs the NATS browser-capture consumer, the outbox relay, the Knowledge deletion-acknowledgement consumer and the public capture resolver over the owned `threads_archive` schema in `schema.sql`. OAuth, own-account synchronization, Data Export import, media retention, privacy deletion and re-resolution are tested library capabilities that the service does not start yet. Provider writes (item 10) need an ADR first. README.md (Project status) is the current account.
 
-  The repository has two gates. The docs-only/OpenSpec gate is the fenced block in DEVELOPMENT.md: git diff --check, openspec validate --all --strict, and openspec validate --archived; `.github/workflows/openspec.yml` runs the two OpenSpec commands in CI. The product gate is `.github/workflows/ci.yml`, whose cargo command list and DEVELOPMENT.md's "### Rust — also the CI gate" block are one list enforced by a drift guard step; the suite needs PostgreSQL (`compose.yaml` locally, a service container in CI). `.github/workflows/fleet.yml` keeps checking its fleet invariants now that a manifest exists.
+  The repository has two gates. The docs-only/OpenSpec gate is the fenced block in DEVELOPMENT.md: git diff --check, openspec validate --all --strict, and openspec validate --archived; `.github/workflows/openspec.yml` runs the two OpenSpec commands in CI. The product gate is `.github/workflows/ci.yml`, whose cargo command list and DEVELOPMENT.md's "### Rust — also the CI gate" block are one list enforced by a drift guard step; the suite needs PostgreSQL and NATS (`compose.yaml` locally, containers in CI). `.github/workflows/fleet.yml` keeps checking its fleet invariants now that a manifest exists.
 
   Development status, binding and overriding anything that plans otherwise: one version only — no v2, no version negotiation, no deprecation window; no database migrations — a schema change edits the schema definition in place; the product is Ratatoskr and never "Ratatoskr Next". Only the repository owner changes this status.
 
@@ -37,10 +37,8 @@ operations:
     guidance:
       - Run the new test before you write the implementation. Confirm it fails for the reason the
         task states, and not for a compile error or a typo.
-      - Run the current docs-only command list in this repository's DEVELOPMENT.md before the change
-        is complete. The first product manifest adds a product gate alongside these unchanged
-        OpenSpec checks. .github/workflows/fleet.yml checks for a test invocation and the applicable
-        Rust or Node lint configuration, but it does not prove that the gate invokes the linter.
+      - Run the full gate in this repository's DEVELOPMENT.md, and the OpenSpec checks listed there,
+        before the change is complete.
       - Do not tick a task whose test has not been run.
   archive:
     guidance:

@@ -1,7 +1,7 @@
 # Developing Ratatoskr Threads
 
 > Status: Active development
-> Last reviewed: 2026-08-25
+> Last reviewed: 2026-12-23
 
 Implementation plan items 1 through 9 are implemented. Item 8 provides owner-scoped immutable
 archive receipts, safe bounded ZIP inspection/extraction, deterministic `threads-export-v1`
@@ -9,12 +9,13 @@ projection and relations, unknown-section retention, replay-safe reconciliation,
 owner-scoped completeness evidence. An export's absence never changes a capture or becomes a
 deletion/native-Saved assertion. Item 9 adds fail-closed media retention, owner deletion and
 Knowledge removal propagation, finite public re-resolution, and restartable parser reprocessing.
+`README.md` (Project status) says which of these the service binary runs.
 
-## Intended toolchain
+## Toolchain
 
 Rust/Tokio (pinned by `rust-toolchain.toml` at 1.97.0), SQLx/PostgreSQL, axum, Reqwest/Rustls,
-`zip` with only its `deflate` feature, tracing, Prometheus, NATS, and media policy. Planned for
-later items: provider fixtures/WireMock and testcontainers.
+`zip` with only its `deflate` feature, tracing, Prometheus, NATS, and media policy. The
+tests use a local fake oEmbed server and recorded fixtures, and the containers of `compose.yaml`.
 
 `RATATOSKR__BUS__URL` is required. Production supplies an nkey through
 `RATATOSKR__BUS__NKEY_SEED_PATH`; the local unauthenticated NATS test broker may omit it.
@@ -71,7 +72,8 @@ the gate above, so a new RustSec advisory cannot hide a clippy or test failure b
 `compose.yaml` on a laptop: user/password/database `threads`, published on `127.0.0.1:5437`) and a
 JetStream-enabled NATS broker (an explicit `docker run ... -js` step in CI, since a `services:`
 container cannot be given a command; `compose.yaml` on a laptop, published on `127.0.0.1:5422`). The
-suite creates disposable databases from the embedded schema per test; without the server the suite
+tests default to the `compose.yaml` addresses; `THREADS_ARCHIVE_TEST_DATABASE_URL` and
+`THREADS_ARCHIVE_TEST_NATS_URL` override them. The suite creates disposable databases from the embedded schema per test; without the server the suite
 fails rather than skips. CI additionally runs the 850-line file ratchet and a guard asserting this
 command list is byte-identical to `.github/workflows/ci.yml`.
 

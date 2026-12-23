@@ -1,6 +1,6 @@
 # Ratatoskr Threads Architecture
 
-> Status: target architecture. This repository is in architecture bootstrap. Provider capabilities are versioned runtime facts and must be verified against the official Threads API during implementation.
+> Status: target architecture. Much of it is implemented; `README.md` (Project status) says what runs today. Sections 3, 4, 16 and 21 give target crate, table, message and metric names. The names that exist are the members in `Cargo.toml`, the tables in `schema.sql`, and the messages and metrics in `README.md`. Provider capabilities are versioned runtime facts and must be verified against the official Threads API during implementation.
 
 ## 1. Purpose
 
@@ -110,17 +110,18 @@ acquisition:
   ShareExtension
   BrowserExtension
   TelegramCapture
+  PublicResolution
   DataExport
   LegacyImport
 
 saved_authority:
   ExplicitUserCapture
   ExportObservation
-  ProviderAccountObservation
+  AuthoritativePlatformState
   LegacyObservation
 ```
 
-`AuthoritativePlatformState` is reserved for a future supported API that explicitly exposes native Saved state. It is not inferred from a capture URL or export category name.
+`AuthoritativePlatformState` covers only the connected account's own posts and replies. It says nothing about native Saved state unless a future supported API explicitly exposes that state, and it is not inferred from a capture URL or export category name.
 
 ### 5.1. Capture meaning
 
@@ -467,8 +468,9 @@ threads.capture.unavailable.v1
 threads.data_export.ingested.v1
 threads.data_export.partial.v1
 threads.post.published.v1
-social.source.upserted.v1
-social.source.unavailable.v1
+social.source.captured.v1
+social.source.updated.v1
+social.source.removed.v1
 ```
 
 Large provider responses and media remain in BlobStore; events carry references and bounded metadata.
