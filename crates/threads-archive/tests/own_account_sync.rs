@@ -33,22 +33,28 @@ impl OfficialOwnContentProvider for FakeOfficialOwnContentProvider {
         clippy::expect_used,
         reason = "a poisoned test fake mutex invalidates the test itself"
     )]
-    async fn list_own_content(
+    fn list_own_content(
         &self,
         _account_id: Uuid,
         watermark: Option<&str>,
-    ) -> Result<OfficialOwnContentPage, ratatoskr_threads_archive::account_sync::OwnAccountSyncError>
-    {
+    ) -> impl Future<
+        Output = Result<
+            OfficialOwnContentPage,
+            ratatoskr_threads_archive::account_sync::OwnAccountSyncError,
+        >,
+    > {
         self.list_calls.fetch_add(1, Ordering::Relaxed);
         self.watermarks
             .lock()
             .expect("test mutex")
             .push(watermark.map(str::to_owned));
-        self.pages
+        let page = self
+            .pages
             .lock()
             .expect("test mutex")
             .pop_front()
-            .ok_or(ratatoskr_threads_archive::account_sync::OwnAccountSyncError::Unavailable)
+            .ok_or(ratatoskr_threads_archive::account_sync::OwnAccountSyncError::Unavailable);
+        std::future::ready(page)
     }
 }
 

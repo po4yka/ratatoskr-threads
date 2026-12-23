@@ -13,7 +13,7 @@ Knowledge removal propagation, finite public re-resolution, and restartable pars
 
 ## Toolchain
 
-Rust/Tokio (pinned by `rust-toolchain.toml` at 1.97.0), SQLx/PostgreSQL, axum, Reqwest/Rustls,
+Rust/Tokio (pinned by `rust-toolchain.toml` at 1.100.1), SQLx/PostgreSQL, axum, Reqwest/Rustls,
 `zip` with only its `deflate` feature, tracing, Prometheus, NATS, and media policy. The
 tests use a local fake oEmbed server and recorded fixtures, and the containers of `compose.yaml`.
 
@@ -75,7 +75,7 @@ connects under the inbox prefix `_INBOX_threads`, XR-021 CONTRACTS.md section R3
 `services/threads-archive/tests/deletion_acks.rs` starts a private anonymous one, so `nats-server`
 must be on `PATH`. CI copies
 it out of the NATS container it starts (the "Put nats-server on PATH" step); locally, install it or
-put the binary from `nats:2.15.3-alpine` on `PATH`. A missing binary fails the test.
+put the binary from `nats:2.15.4-alpine` on `PATH`. A missing binary fails the test.
 
 ## Local run
 

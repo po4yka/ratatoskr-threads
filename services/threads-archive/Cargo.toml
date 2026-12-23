@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 axum.workspace = true
 async-nats.workspace = true
-ratatoskr-threads-archive = { path = "../../crates/threads-archive" }
+ratatoskr-threads-archive = { workspace = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,7 +32,7 @@ uuid.workspace = true
 http-body-util.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
-ratatoskr-threads-archive = { path = "../../crates/threads-archive", features = ["test-support"] }
+ratatoskr-threads-archive = { workspace = true, features = ["test-support"] }
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

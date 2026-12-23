@@ -57,22 +57,22 @@ impl FakeTransport {
 }
 
 impl EventTransport for FakeTransport {
-    async fn publish(
+    fn publish(
         &self,
         subject: &'static str,
         event_id: Uuid,
         body: Vec<u8>,
-    ) -> Result<(), PublishFailure> {
+    ) -> impl Future<Output = Result<(), PublishFailure>> {
         if let Some(class) = self
             .refusals
             .lock()
             .expect("the queue is not poisoned")
             .pop_front()
         {
-            return Err(PublishFailure {
+            return std::future::ready(Err(PublishFailure {
                 class,
                 error: NatsError::Unacknowledged,
-            });
+            }));
         }
         self.sent
             .lock()
@@ -82,7 +82,7 @@ impl EventTransport for FakeTransport {
                 event_id,
                 body,
             });
-        Ok(())
+        std::future::ready(Ok(()))
     }
 }
 
