@@ -1,0 +1,47 @@
+# Data Export import
+
+How Ratatoskr takes in a Threads Data Export that its owner supplies, and what the import may claim. The
+library implements this; the service has no route for it yet.
+
+## Receipt
+
+- The exact archive goes to immutable content-addressed storage before anything parses it. An import run
+  records the owner, the SHA-256 digest, the byte length and the raw reference.
+- An archive of more than 64 MiB is refused here and leaves no run.
+- The same owner and digest return the existing run. The same bytes from another owner create a separate run.
+- The receipt supports later [reprocessing](data-export-reprocessing.md). Its digest, blob reference,
+  detected version and first import report never change; each reprocessing operation keeps its own parser
+  version, result and completeness evidence.
+
+## Inspection
+
+- The import refuses traversal, absolute and backslash paths, and these excesses, before it normalizes any
+  record:
+
+| Limit | Value |
+|---|---|
+| Entries | 1000 |
+| Path depth | 16 |
+| Compressed bytes | 64 MiB |
+| Decompressed bytes | 256 MiB |
+| Compression ratio | 100:1 |
+
+- A refusal keeps the receipt, marks the run `failed` with a warning that names the limit, and stores no
+  post and no relation.
+
+## Parsing
+
+- One parser exists, for the `threads-export-v1` layout. It sorts posts and directed relations, so the order
+  of the archive entries never changes the result.
+- Each post gets `data_export` acquisition and `export_observation` authority.
+- Planned: a post that a capture or the official API already stored keeps its provenance. Today the import
+  replaces its text, acquisition method and authority, and publishes an update with the export provenance.
+- Unknown ZIP sections stay linked to the raw archive, and the run finishes with a warning.
+
+## Reconciliation
+
+- Records match by stable provider identity. A completed import that is repeated publishes no duplicate
+  fact.
+- The stored report counts, per owner: export identities, matches, export-only identities, capture-only
+  comparable identities and captures that cannot be compared.
+- Absence from an export never deletes or changes a capture.

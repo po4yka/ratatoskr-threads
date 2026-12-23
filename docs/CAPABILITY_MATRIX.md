@@ -2,7 +2,7 @@
 
 Status: authoritative for this repository. Records what `ratatoskr-threads` can acquire from Threads, what each acquisition mode is allowed to prove about saved state, and how the model aligns with the published social contracts.
 
-Threads' API surface is limited and evolving, and the monolith captured Threads permalinks without a capability model, so gaps were silent: records existed whose provenance nobody could explain, and absence was indistinguishable from deletion. This matrix exists so that cannot recur. The executable form of everything below lives in `crates/threads-archive/src/capability.rs`, `crates/threads-archive/src/relation.rs`, and their tests; the behavior contracts live in `openspec/specs/capability-model/` and `openspec/specs/relation-contract/`.
+Threads' API surface is limited and evolving, and the monolith captured Threads permalinks without a capability model, so gaps were silent: records existed whose provenance nobody could explain, and absence was indistinguishable from deletion. This matrix exists so that cannot recur. The executable form of everything below lives in `crates/threads-archive/src/capability.rs`, `crates/threads-archive/src/relation.rs`, and their tests; the behavior contracts live in [`specs/capability-model.md`](specs/capability-model.md) and [`specs/relation-contract.md`](specs/relation-contract.md).
 
 ## The matrix
 

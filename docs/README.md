@@ -7,6 +7,7 @@
 - `DATA_MODEL.md` — owned `threads_archive` schema.
 - `CAPABILITY_MATRIX.md` — acquisition modes, support status, and authority ceilings.
 - `ENGINEERING_RULES.md` — detailed subsystem rules that `AGENTS.md` points to.
+- `specs/` — the behaviour that exists today, one file per capability.
 - `THREAT_MODEL.md` — OAuth, privacy, relation, archive, and write risks.
 - `TESTING.md` — capability, relation, capture, importer, and privacy tests.
 - `IMPLEMENTATION_PLAN.md` — ordered vertical slices.
