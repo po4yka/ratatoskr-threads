@@ -217,7 +217,7 @@ async fn deletion_between_selection_and_claim_prevents_request_and_resurrection(
     let durable: (i64, i64) = sqlx::query_as(
         "select \
            (select count(*) from threads_archive.post_revisions), \
-           (select count(*) from threads_archive.outbox_events)",
+           (select count(*) from threads_archive.outbox)",
     )
     .fetch_one(test.database.pool())
     .await

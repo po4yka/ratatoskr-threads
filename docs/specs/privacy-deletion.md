@@ -54,7 +54,10 @@ about it. The library implements this; the service has no route or command for i
 - Planned: the operation stays pending until every scheduled blob is verified deleted or absent. Today the
   operation is `complete` at the commit, and only the blob task stays pending.
 
-## Removal facts survive
+## Outbox
+
+When a source goes, the deletion also removes the facts of its post and the reports of the deleted capture that
+are still in the outbox. It selects only the rows of the owner of the request.
 
 No deletion removes a `social.source.removed.v1` row from the outbox. A removal that Knowledge has not
 acknowledged keeps its stored bytes, whatever is deleted later.

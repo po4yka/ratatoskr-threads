@@ -229,13 +229,10 @@ async fn an_unacknowledged_removal_moves_the_gauges_and_never_the_readiness() {
     let test = TestDatabase::create().await.expect("a prepared database");
     let id = Uuid::now_v7();
     sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, occurred_at) \
-         values ($1, 'social.source.removed.v1', 'capture', $2, $3, \
-                 now() - interval '90 seconds')",
+        "insert into threads_archive.outbox (message_id, subject, payload) \
+         values ($1, 'evt.social.source.removed.v1', $2)",
     )
     .bind(id)
-    .bind(Uuid::now_v7())
     .bind(removal_envelope(id))
     .execute(test.database.pool())
     .await
@@ -264,7 +261,7 @@ async fn an_unacknowledged_removal_moves_the_gauges_and_never_the_readiness() {
         "Knowledge never answered and the service is ready: {ready}"
     );
     assert!(
-        ready.contains("\"name\":\"deletion_acks\",\"state\":\"pass\""),
+        ready.contains("\"name\":\"ratatoskr_threads_deletion_acks\",\"state\":\"pass\""),
         "the acknowledgement consumer is a readiness check: {ready}"
     );
 
@@ -292,29 +289,47 @@ async fn an_unacknowledged_removal_moves_the_gauges_and_never_the_readiness() {
 }
 
 #[tokio::test]
-async fn a_durable_that_differs_from_its_spec_keeps_the_service_from_starting() {
+async fn a_durable_that_differs_from_its_spec_keeps_the_service_unready_until_it_is_right() {
     let broker = PrivateBroker::start();
-    let _context = provision(&broker.url(), "evt.knowledge.deletion.>").await;
+    let context = provision(&broker.url(), "evt.knowledge.deletion.>").await;
     let test = TestDatabase::create().await.expect("a prepared database");
     let port = free_port();
     let mut child = spawn_service(&broker, &test, port);
 
-    let deadline = Instant::now() + READY_TIMEOUT;
-    let exited = loop {
-        if let Some(status) = child.try_wait().expect("the child can be polled") {
-            break status.code();
-        }
+    wait_for("the consumer to refuse the durable", async || {
+        let answer = http_get(port, "/health/ready");
         assert!(
-            Instant::now() < deadline,
-            "the service kept running over a mismatched durable"
-        );
-        assert!(
-            !matches!(http_get(port, "/health/ready"), Some((200, _))),
+            !matches!(answer, Some((200, _))),
             "the service reported ready over a mismatched durable"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(exited, Some(1), "a deployment fault exits non-zero");
+        answer.is_some_and(|(_, body)| {
+            body.contains(
+                "\"name\":\"ratatoskr_threads_deletion_acks\",\"state\":\"fail\",\
+                 \"reason\":\"restarting\"",
+            ) && body.contains("\"name\":\"threads_browser_capture\",\"state\":\"pass\"")
+        })
+    })
+    .await;
 
+    let events = context
+        .get_stream(EVENTS_STREAM)
+        .await
+        .expect("the events stream exists");
+    events
+        .delete_consumer(DURABLE)
+        .await
+        .expect("the wrong durable is deleted");
+    provision(&broker.url(), ACK_SUBJECT).await;
+    wait_for("readiness", async || {
+        matches!(http_get(port, "/health/ready"), Some((200, _)))
+    })
+    .await;
+    assert!(
+        child.try_wait().expect("the child can be polled").is_none(),
+        "the same process recovered"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
     test.cleanup().await.expect("cleanup drops");
 }

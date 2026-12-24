@@ -12,7 +12,7 @@ use ratatoskr_threads_archive::test_support::{TestDatabase, nats_url, raw_object
 const BIN: &str = env!("CARGO_BIN_EXE_ratatoskr-threads-archive");
 const READY_TIMEOUT: Duration = Duration::from_mins(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long the service may take to notice a vanished broker: its reconnect grace plus a probe.
+/// How long the service may take to notice a vanished broker.
 const BUS_LOSS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Reserves a free loopback port for the operator listener.
@@ -41,11 +41,7 @@ fn http_get(port: u16, path: &str) -> Option<(u16, String)> {
 }
 
 async fn spawn_service(database_url: &str, admin_port: u16) -> Child {
-    spawn_service_with_bus(database_url, admin_port, &nats_url()).await
-}
-
-async fn spawn_service_with_bus(database_url: &str, admin_port: u16, bus_url: &str) -> Child {
-    spawn_service_on(database_url, admin_port, free_port(), bus_url).await
+    spawn_service_on(database_url, admin_port, free_port(), &nats_url()).await
 }
 
 #[expect(clippy::expect_used, reason = "boot-test helper; see free_port")]
@@ -371,11 +367,11 @@ async fn forward(mut inbound: tokio::net::TcpStream, upstream: String) {
 
 impl BrokerProxy {
     #[expect(clippy::expect_used, reason = "boot-test helper; see free_port")]
-    async fn start(upstream_url: &str) -> Self {
+    async fn start(upstream_url: &str, port: u16) -> Self {
         let upstream = upstream_url.trim_start_matches("nats://").to_owned();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .expect("a loopback port is free");
+            .expect("the loopback port is free");
         let address = listener.local_addr().expect("a bound address");
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {
@@ -398,44 +394,86 @@ impl BrokerProxy {
     }
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn bus_worker_exit_flips_readiness_and_exit_code() {
-    let test = TestDatabase::create().await.expect("a prepared database");
-    let url = test_url(test.name());
-    let port = free_port();
-    let proxy = BrokerProxy::start(&nats_url()).await;
-
-    let mut child = spawn_service_with_bus(&url, port, &proxy.url()).await;
-    let deadline = Instant::now() + READY_TIMEOUT;
-    let mut ready = false;
-    while Instant::now() < deadline && !ready {
-        ready = matches!(http_get(port, "/health/ready"), Some((200, _)));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(ready, "the service never became ready");
-
-    proxy.kill().await;
-
-    // Readiness must turn false once the bus worker is gone, and the process must then exit
-    // non-zero instead of logging the loss and staying up.
-    let deadline = Instant::now() + BUS_LOSS_TIMEOUT;
-    let mut not_ready = false;
-    while Instant::now() < deadline && !not_ready {
-        not_ready = matches!(http_get(port, "/health/ready"), Some((503, _)));
+/// Polls readiness until it answers `status`, and returns the last body.
+async fn wait_for_readiness(port: u16, status: u16, limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
+    loop {
+        let answer = http_get(port, "/health/ready");
+        if let Some((_, body)) = answer.as_ref().filter(|(seen, _)| *seen == status) {
+            return body.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "readiness did not become {status}: {answer:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if !not_ready {
-        let _ = child.kill();
-    }
-    assert!(not_ready, "readiness stayed 200 after the broker went away");
+}
 
-    let exited = wait_with_timeout(&mut child, SHUTDOWN_TIMEOUT).expect("no spawn error");
-    let _ = child.kill();
-    let _ = child.wait();
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_bus_withdraws_readiness_and_the_process_recovers_when_it_returns() {
+    let test = TestDatabase::create().await.expect("a prepared database");
+    let url = test_url(test.name());
+    let (admin, api) = (free_port(), free_port());
+    let proxy = BrokerProxy::start(&nats_url(), 0).await;
+    let (bus_url, bus_port) = (proxy.url(), proxy.address.port());
+    let mut child = spawn_service_on(&url, admin, api, &bus_url).await;
+    wait_for_readiness(admin, 200, READY_TIMEOUT).await;
+
+    proxy.kill().await;
+    let body = wait_for_readiness(admin, 503, BUS_LOSS_TIMEOUT).await;
     assert!(
-        matches!(exited, Some(code) if code != 0),
-        "a service that lost its bus must exit non-zero, got {exited:?}"
+        body.contains(
+            "{\"name\":\"threads_browser_capture\",\"state\":\"fail\",\"reason\":\"restarting\"}"
+        ),
+        "the stopped consumer names itself: {body}"
+    );
+    let (status, _) = http_get(api, "/v1/threads/posts").expect("the read routes still answer");
+    assert_eq!(status, 401, "a lost bus does not end the product listener");
+
+    let _proxy = BrokerProxy::start(&nats_url(), bus_port).await;
+    wait_for_readiness(admin, 200, READY_TIMEOUT).await;
+    assert!(
+        child.try_wait().expect("the child can be polled").is_none(),
+        "the same process recovered"
+    );
+    send_sigterm(&child);
+    let exited = wait_with_timeout(&mut child, SHUTDOWN_TIMEOUT).expect("no wait error");
+    assert_eq!(exited, Some(0));
+    test.cleanup().await.expect("cleanup drops");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_service_that_starts_before_the_bus_serves_reads_and_stops_cleanly() {
+    let test = TestDatabase::create().await.expect("a prepared database");
+    let (admin, api, bus) = (free_port(), free_port(), free_port());
+    let bus_url = format!("nats://127.0.0.1:{bus}");
+    let mut child = spawn_service_on(&test_url(test.name()), admin, api, &bus_url).await;
+
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let mut body = String::new();
+    while Instant::now() < deadline && !body.contains("disconnected") {
+        body = http_get(admin, "/health/ready").map_or_else(String::new, |(status, body)| {
+            assert_eq!(status, 503, "{body}");
+            body
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        body.contains("{\"name\":\"bus\",\"state\":\"fail\",\"reason\":\"disconnected\"}"),
+        "{body}"
+    );
+    let (status, _) = http_get(api, "/v1/threads/posts").expect("the read routes answer");
+    assert_eq!(status, 401);
+
+    send_sigterm(&child);
+    let exited = wait_with_timeout(&mut child, SHUTDOWN_TIMEOUT).expect("no wait error");
+    assert_eq!(
+        exited,
+        Some(0),
+        "a stop before the first connection is clean"
     );
     test.cleanup().await.expect("cleanup drops");
 }

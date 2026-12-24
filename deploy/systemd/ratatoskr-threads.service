@@ -1,0 +1,64 @@
+[Unit]
+Description=Ratatoskr Threads
+Documentation=https://github.com/po4yka/ratatoskr-threads/blob/main/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+# Stopped and restarted with the rest of the deployment; see ratatoskr.target in ratatoskr-platform.
+PartOf=ratatoskr.target
+
+[Service]
+Type=exec
+User=ratatoskr-threads
+Group=ratatoskr-threads
+EnvironmentFile=/etc/ratatoskr/threads.conf
+ExecStartPre=/usr/local/bin/ratatoskr-threads-archive check-config
+ExecStart=/usr/local/bin/ratatoskr-threads-archive
+Restart=always
+RestartSec=10s
+KillSignal=SIGTERM
+# Longer than the shutdown window of the example (RATATOSKR__LIMITS__SHUTDOWN_TIMEOUT_MS, 10 s by
+# default), so systemd never kills a clean stop. Raise both together.
+TimeoutStopSec=35s
+
+StandardOutput=append:/mnt/nvme/ratatoskr/logs/threads.log
+StandardError=append:/mnt/nvme/ratatoskr/logs/threads.log
+
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=128
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+# `ratatoskr` is the shared group of every Ratatoskr unit: /etc/ratatoskr is 0750 root:ratatoskr and
+# /mnt/nvme/ratatoskr/logs 0770 root:ratatoskr (ratatoskr-platform deploy/README.md step 1), so
+# without it this process cannot reach its own nkey seed. `Group=` sets the primary group only.
+SupplementaryGroups=ratatoskr
+# The raw answers of the public oEmbed surface. The service writes no other file.
+ReadWritePaths=/mnt/nvme/ratatoskr/blobs/ratatoskr-threads
+ReadOnlyPaths=/etc/ratatoskr/threads.nkey
+
+[Install]
+WantedBy=ratatoskr.target

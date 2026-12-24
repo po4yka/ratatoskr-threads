@@ -40,21 +40,50 @@ error envelope.
 
 ## Readiness
 
-- Readiness is 503 until startup is complete, 200 once both listeners are bound and the workers run, and 503
-  again when draining begins or a worker stops.
-- The body lists the checks in a stable order by name: `bus`, `database`, `deletion_acks`, `drain`,
-  `resolver`, `startup`. Each check passes, or fails with a reason. The database check appears only when a
-  database is configured, and a worker check only once the worker has started.
-- A database that does not answer shows a failed check with the reason `dependency_unavailable`, and
-  readiness stays 200.
+- Readiness is 200 only while startup is complete, no drain has begun and every task component below is ready.
+  Otherwise it is 503.
+- The body lists the checks in a stable order by name. Each check passes, or fails with a reason:
+
+| Check | Subject | Reasons of a failure |
+|---|---|---|
+| `startup` | both listeners are bound | `startup_incomplete` |
+| `drain` | no shutdown has begun | `shutdown_requested` |
+| `database` | the last probe, which does not decide readiness | `dependency_unavailable` |
+| `bus` | the first connection to the broker | `starting`, `disconnected`, `stopped` |
+| `outbox` | the relay | `starting`, `restarting`, `stopped`, `publish_failed` |
+| `outbox_upkeep` | the task that queues removals again and deletes old rows | `starting`, `restarting`, `stopped` |
+| `resolver` | the capture resolver | `starting`, `restarting`, `stopped` |
+| `threads_browser_capture`, `ratatoskr_threads_deletion_acks` | the consumer of the durable with that name | `starting`, `restarting`, `stopped`, `message_overdue` |
+
+- The checks `outbox`, `threads_browser_capture` and `ratatoskr_threads_deletion_acks` appear with the first
+  connection to the broker.
+- The `database` check alone never makes the service unready. The tasks that need the database do, because
+  they stop when it does not answer.
 - A readiness request never opens a database connection. A background probe asks the database every
   5 seconds.
+
+## Background tasks
+
+The relay, the consumers, the inbox, the supervision and the readiness come from `ratatoskr-service-runtime`
+(`docs/specs/service-runtime.md` of `ratatoskr-contracts`).
+
+- A task that stops logs its error, fails its check and starts again in the same process, after 1 second at
+  first and at most 30 seconds. The process does not exit for it.
+- The service starts without the broker and tries to connect until it succeeds. Until then it serves the read
+  routes and resolves captures, and `/health/ready` is 503.
+- A consumer whose durable is missing or differs from its specification stays down, and starts when Edge
+  corrects the durable. The service never creates or changes a durable.
+- The relay of the crate publishes the outbox with `keep_published: None`. The deletion that the crate offers
+  goes by age alone, so it would also delete a removal that Knowledge has not acknowledged, and nothing could
+  [publish it again](removal-acknowledgement.md). The task `outbox_upkeep` of this service deletes the old rows
+  instead.
 
 ## Stop
 
 - On SIGTERM or SIGINT the service stops taking new work, finishes within the shutdown window
   (`RATATOSKR__LIMITS__SHUTDOWN_TIMEOUT_MS`, default 10000), closes the database pool, flushes telemetry and
   exits 0. A second signal does not extend the window.
-- When the NATS worker, the capture resolver or the deletion-acknowledgement consumer returns before a
-  shutdown, the service answers 503 on `/health/ready` and exits with a non-zero status. It never logs the
-  error and stays ready. A lost broker connection counts after 5 seconds.
+- The listeners and the tasks share the window. A task or a request that does not finish in it is aborted, and
+  the process exits 1. The broker delivers an unfinished message again, and the resolver claims an unfinished
+  capture again after its lease of 120 seconds.
+- A listener that stops before a shutdown ends the process with exit code 1.

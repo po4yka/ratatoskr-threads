@@ -75,7 +75,7 @@ async fn lifecycle_counts(pool: &sqlx::PgPool) -> Result<(i64, i64, i64), sqlx::
         "select \
            (select count(*) from threads_archive.captures), \
            (select count(*) from threads_archive.deletion_operations), \
-           (select count(*) from threads_archive.outbox_events)",
+           (select count(*) from threads_archive.outbox)",
     )
     .fetch_one(pool)
     .await
@@ -371,7 +371,7 @@ async fn assert_duplicate_capture_retained(
                (select count(*) from threads_archive.captures where post_id = $1), \
                (select first_capture_id from threads_archive.social_sources where social_source_id = $2), \
                (select count(*) from threads_archive.local_source_removals), \
-               (select count(*) from threads_archive.outbox_events where event_type like '%removed%')",
+               (select count(*) from threads_archive.outbox where subject like '%removed%')",
         )
         .bind(post_id)
         .bind(social_source_id)
@@ -462,15 +462,15 @@ async fn deleting_the_final_capture_commits_content_free_audit_and_one_typed_rem
            (select count(*) from threads_archive.social_sources), \
            (select count(*) from threads_archive.deletion_operations), \
            (select count(*) from threads_archive.local_source_removals), \
-           (select count(*) from threads_archive.outbox_events \
-             where event_type = 'social.source.removed.v1')",
+           (select count(*) from threads_archive.outbox \
+             where subject = 'evt.social.source.removed.v1')",
     )
     .fetch_one(pool)
     .await
     .expect("final deletion counts read");
     let (event_payload,): (serde_json::Value,) = sqlx::query_as(
-        "select payload from threads_archive.outbox_events \
-         where event_type = 'social.source.removed.v1'",
+        "select payload from threads_archive.outbox \
+         where subject = 'evt.social.source.removed.v1'",
     )
     .fetch_one(pool)
     .await
@@ -678,7 +678,7 @@ async fn connection_only_sources_each_emit_one_removal_and_replay_is_idempotent(
         .expect("completed delivery replays");
     let removed_sources: Vec<(uuid::Uuid,)> = sqlx::query_as(
         "select (payload->'payload'->>'social_source_id')::uuid \
-         from threads_archive.outbox_events where event_type = 'social.source.removed.v1' \
+         from threads_archive.outbox where subject = 'evt.social.source.removed.v1' \
          order by (payload->'payload'->>'social_source_id')::uuid",
     )
     .fetch_all(pool)

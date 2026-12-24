@@ -25,16 +25,19 @@ With the bus configured the surface that completes its work must be configured t
 evidence) is required, and the process refuses to start (exit 78) without it. This is a breaking change
 of XR-021: a bus-only configuration used to boot and now does not. The same change edited
 `schema.sql` in place (`captures.operation_id`, `command_id`, `resolution_attempts`,
-`operation_reported_at`, `outbox_events.last_error`, the `event_type` CHECK and the `operation` value of the `aggregate_type` CHECK); there is no migration,
-so recreate a development database from the current schema.
+`operation_reported_at`); there is no migration, so recreate a development database from the current
+schema.
 
 The service also consumes the Edge-provisioned durable `ratatoskr_threads_deletion_acks`
-(Knowledge's acknowledgement of a removal fact, XR-021 CONTRACTS.md R5-11) and refuses to start when
+(Knowledge's acknowledgement of a removal fact, XR-021 CONTRACTS.md R5-11) and stays unready while
 it is missing or differs. `RATATOSKR__TOMBSTONE__RESEND_AFTER_SECONDS` (600) and
 `RATATOSKR__TOMBSTONE__RESEND_CAP_SECONDS` (21600) schedule the republication of an unacknowledged
-removal. This round changed `schema.sql` in place again (`outbox_events.acknowledged_at`,
-`ack_outcome`, `resend_count`, `next_resend_at`), `nats::run` takes a `ResendPolicy`, and a
-development database must be recreated.
+removal.
+
+The relay, the inbox, the consumers, the supervision and the readiness come from
+`ratatoskr-service-runtime`. The tables `outbox` and `inbox` in `schema.sql` are copies of its
+definition with a few additions of this service, so a development database with the former
+`outbox_events` and `inbox_events` must be recreated.
 
 ## Code size limits
 

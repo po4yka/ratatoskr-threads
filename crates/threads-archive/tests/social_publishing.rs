@@ -51,8 +51,8 @@ async fn resolved_capture_appends_contract_conformant_captured_fact() {
     .expect("the resolved post reads");
 
     let event: Option<(String, serde_json::Value)> = sqlx::query_as(
-        "select event_type, payload from threads_archive.outbox_events \
-         where aggregate_type = 'capture' and aggregate_id = $1",
+        "select subject, payload from threads_archive.outbox \
+         where payload ->> 'correlation_id' = 'capture:' || $1::text",
     )
     .bind(capture_id)
     .fetch_optional(database.database.pool())
@@ -65,8 +65,8 @@ async fn resolved_capture_appends_contract_conformant_captured_fact() {
         .expect("raw fixture directory cleans up");
 
     assert_eq!(
-        event.as_ref().map(|(event_type, _)| event_type.as_str()),
-        Some("social.source.captured.v1"),
+        event.as_ref().map(|(subject, _)| subject.as_str()),
+        Some("evt.social.source.captured.v1"),
         "a preserved capture must append its state-carried social fact"
     );
     let (_, body) = event.expect("the captured fact is present");
@@ -186,8 +186,8 @@ async fn post_tombstone_appends_deleted_upstream_update_without_erasing_evidence
         .await
         .expect("the provider deletion is recorded");
     let events: Vec<(String, serde_json::Value)> = sqlx::query_as(
-        "select event_type, payload from threads_archive.outbox_events \
-         where aggregate_type = 'capture' and aggregate_id = $1 order by occurred_at, event_id",
+        "select subject, payload from threads_archive.outbox \
+         where payload ->> 'correlation_id' = 'capture:' || $1::text order by position",
     )
     .bind(capture_id)
     .fetch_all(database.database.pool())
@@ -212,7 +212,7 @@ async fn post_tombstone_appends_deleted_upstream_update_without_erasing_evidence
         2,
         "a tombstone must append exactly one new fact"
     );
-    assert_eq!(events[1].0, "social.source.updated.v1");
+    assert_eq!(events[1].0, "evt.social.source.updated.v1");
     let envelope = EventEnvelope::from_json(
         serde_json::to_vec(&events[1].1)
             .expect("stored envelope re-serializes")
@@ -231,7 +231,7 @@ async fn post_tombstone_appends_deleted_upstream_update_without_erasing_evidence
     assert!(
         events
             .iter()
-            .all(|(kind, _)| kind != "social.source.removed.v1")
+            .all(|(kind, _)| kind != "evt.social.source.removed.v1")
     );
 }
 
@@ -390,8 +390,8 @@ async fn late_knowledge_completion_cannot_resurrect_a_locally_removed_source() {
     let (links, outcome): (i64, String) = sqlx::query_as(
         "select \
            (select count(*) from threads_archive.social_analysis_links), \
-           (select handler_outcome from threads_archive.inbox_events \
-            where consumer_name = 'threads-social-source-knowledge' and event_id = $1)",
+           (select outcome from threads_archive.inbox \
+            where consumer = 'threads-social-source-knowledge' and message_id = $1)",
     )
     .bind(event_id)
     .fetch_one(database.database.pool())
@@ -400,7 +400,7 @@ async fn late_knowledge_completion_cannot_resurrect_a_locally_removed_source() {
 
     assert_eq!(first, CompletionLinkOutcome::LocallyRemoved);
     assert_eq!(replay, CompletionLinkOutcome::Duplicate);
-    assert_eq!((links, outcome), (0, "locally_removed".to_owned()));
+    assert_eq!((links, outcome), (0, "skipped".to_owned()));
 
     database.cleanup().await.expect("cleanup succeeds");
 }
@@ -420,8 +420,8 @@ async fn unavailable_only_capture_does_not_append_social_source_fact() {
         .await
         .expect("the unavailable fallback is preserved");
     let facts: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.outbox_events \
-         where aggregate_type = 'capture' and aggregate_id = $1",
+        "select count(*) from threads_archive.outbox \
+         where payload ->> 'correlation_id' = 'capture:' || $1::text",
     )
     .bind(capture_id)
     .fetch_one(database.database.pool())
@@ -437,8 +437,8 @@ async fn unavailable_only_capture_does_not_append_social_source_fact() {
 
 async fn captured_fact(database: &TestDatabase, capture_id: Uuid) -> SocialSourceCaptured {
     let body: serde_json::Value = sqlx::query_scalar(
-        "select payload from threads_archive.outbox_events \
-         where aggregate_type = 'capture' and aggregate_id = $1",
+        "select payload from threads_archive.outbox \
+         where payload ->> 'correlation_id' = 'capture:' || $1::text",
     )
     .bind(capture_id)
     .fetch_one(database.database.pool())

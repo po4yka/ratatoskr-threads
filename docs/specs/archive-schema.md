@@ -60,10 +60,16 @@ and identities below, whatever the calling code does.
   must name one export receipt and one parser version.
 - Audit and report rows hold no secret and no large body.
 
-## Outbox acknowledgement
+## Outbox and inbox
 
-`outbox_events` has `acknowledged_at`, `ack_outcome` (`applied` or `refused`), `resend_count` and
-`next_resend_at`. A new row has a `resend_count` of 0 and null in the other three.
+- `outbox` and `inbox` have the columns, constraints and indexes that `ratatoskr-service-runtime` defines. A
+  test compares them with the definition in the pinned crate.
+- `outbox` adds `acknowledged_at`, `ack_outcome` (`applied` or `refused`) and `resend_count`. A new row has a
+  `resend_count` of 0 and null in the other two. Only a removal can have another value.
+- The database refuses an outbox subject other than the four of
+  [`social-source-publishing`](social-source-publishing.md#outbox-relay).
+- The owner, the event type, the aggregate and the correlation of a message are in its stored envelope and in
+  no column.
 
 ## Test databases
 

@@ -6,10 +6,11 @@ use ratatoskr_social_contracts::{SocialContractError, report_envelope};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-const OPERATION_REPORT_EVENT: &str = "platform.operation.reported.v1";
+use crate::outbox;
+
 const PRODUCER: &str = "ratatoskr-threads";
 
-/// The entity a report is filed under in the outbox.
+/// The entity that a report names as its aggregate.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ReportAggregate {
     /// The explicit capture the operation advances.
@@ -37,9 +38,6 @@ pub(crate) enum ReportError {
     /// A member of the report or its envelope failed its contract grammar.
     #[error("the operation report could not be constructed")]
     Contract(#[from] SocialContractError),
-    /// The envelope could not be rendered as canonical JSON.
-    #[error("the operation report could not be serialized")]
-    Serialization(#[from] serde_json::Error),
     /// The outbox write failed.
     #[error("the operation report could not be stored")]
     Persistence(#[from] sqlx::Error),
@@ -71,21 +69,6 @@ pub(crate) async fn append_report(
         EventId(event_id),
         report,
     )?;
-    let payload: serde_json::Value =
-        serde_json::from_str(&envelope.to_canonical_json().map_err(construction)?)?;
-    sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, correlation_id, causation_id, occurred_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, now())",
-    )
-    .bind(event_id)
-    .bind(OPERATION_REPORT_EVENT)
-    .bind(aggregate_type)
-    .bind(aggregate_id)
-    .bind(payload)
-    .bind(target.operation_id.0)
-    .bind(target.command_id)
-    .execute(connection)
-    .await?;
+    outbox::enqueue(connection, &envelope).await?;
     Ok(())
 }

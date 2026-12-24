@@ -26,11 +26,11 @@ const DECLARED_TABLES: [&str; 29] = [
     "export_reprocessing_items",
     "export_reprocessing_runs",
     "export_runs",
-    "inbox_events",
+    "inbox",
     "library_posts",
     "local_source_removals",
     "media",
-    "outbox_events",
+    "outbox",
     "post_relations",
     "post_revisions",
     "posts",
@@ -252,42 +252,37 @@ async fn unknown_acquisition_method_is_refused_by_named_check() {
 }
 
 #[tokio::test]
-async fn outbox_refuses_unlisted_event_types() {
+async fn outbox_refuses_unlisted_subjects() {
     let test = TestDatabase::create().await.expect("a fresh test database");
     let pool = test.database.pool();
-    let insert = "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, occurred_at) \
-         values ($1, $2, 'capture', $3, '{}'::jsonb, now())";
+    let insert = "insert into threads_archive.outbox (message_id, subject, payload) \
+         values ($1, $2, '{}'::jsonb)";
 
     for listed in [
-        "platform.operation.reported.v1",
-        "social.source.captured.v1",
-        "social.source.updated.v1",
-        "social.source.removed.v1",
+        "evt.platform.operation.reported.v1",
+        "evt.social.source.captured.v1",
+        "evt.social.source.updated.v1",
+        "evt.social.source.removed.v1",
     ] {
         let inserted = sqlx::query(insert)
             .bind(Uuid::now_v7())
             .bind(listed)
-            .bind(Uuid::now_v7())
             .execute(pool)
             .await;
         assert!(
             inserted.is_ok(),
-            "listed type {listed} must insert: {:?}",
+            "listed subject {listed} must insert: {:?}",
             inserted.err().map(|error| error.to_string())
         );
     }
     let refused = sqlx::query(insert)
         .bind(Uuid::now_v7())
-        .bind("social.source.deleted.v1")
-        .bind(Uuid::now_v7())
+        .bind("evt.social.source.deleted.v1")
         .execute(pool)
         .await
-        .expect_err("an event type outside the relay's closed list must be unstorable");
+        .expect_err("a subject outside the closed list must be unstorable");
     assert!(
-        refused
-            .to_string()
-            .contains("outbox_events_event_type_check"),
+        refused.to_string().contains("outbox_subject_is_known"),
         "the named CHECK constraint must reject it: {refused}"
     );
 
@@ -300,53 +295,43 @@ async fn outbox_rows_start_unacknowledged_and_the_outcome_is_closed() {
     let pool = test.database.pool();
     let event_id = Uuid::now_v7();
     sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, occurred_at) \
-         values ($1, 'social.source.removed.v1', 'capture', $2, '{}'::jsonb, now())",
+        "insert into threads_archive.outbox (message_id, subject, payload) \
+         values ($1, 'evt.social.source.removed.v1', '{}'::jsonb)",
     )
     .bind(event_id)
-    .bind(Uuid::now_v7())
     .execute(pool)
     .await
     .expect("a row inserts without the acknowledgement columns");
 
-    let (acknowledged, outcome, resend_count, next_resend): (bool, Option<String>, i32, bool) =
-        sqlx::query_as(
-            "select acknowledged_at is null, ack_outcome, resend_count, next_resend_at is null \
-             from threads_archive.outbox_events where event_id = $1",
-        )
-        .bind(event_id)
-        .fetch_one(pool)
-        .await
-        .expect("the row is stored");
-    assert!(
-        acknowledged && next_resend,
-        "a new row is unacknowledged and unarmed"
-    );
+    let (unacknowledged, outcome, resend_count): (bool, Option<String>, i32) = sqlx::query_as(
+        "select acknowledged_at is null, ack_outcome, resend_count \
+             from threads_archive.outbox where message_id = $1",
+    )
+    .bind(event_id)
+    .fetch_one(pool)
+    .await
+    .expect("the row is stored");
+    assert!(unacknowledged, "a new row is unacknowledged");
     assert_eq!(outcome, None);
     assert_eq!(resend_count, 0);
 
     for allowed in ["applied", "refused"] {
-        sqlx::query(
-            "update threads_archive.outbox_events set ack_outcome = $2 where event_id = $1",
-        )
-        .bind(event_id)
-        .bind(allowed)
-        .execute(pool)
-        .await
-        .expect("a closed outcome is storable");
+        sqlx::query("update threads_archive.outbox set ack_outcome = $2 where message_id = $1")
+            .bind(event_id)
+            .bind(allowed)
+            .execute(pool)
+            .await
+            .expect("a closed outcome is storable");
     }
     let refused = sqlx::query(
-        "update threads_archive.outbox_events set ack_outcome = 'ignored' where event_id = $1",
+        "update threads_archive.outbox set ack_outcome = 'ignored' where message_id = $1",
     )
     .bind(event_id)
     .execute(pool)
     .await
     .expect_err("an outcome outside the closed list is refused");
     assert!(
-        refused
-            .to_string()
-            .contains("outbox_events_ack_outcome_check"),
+        refused.to_string().contains("outbox_ack_outcome_check"),
         "the named CHECK constraint must reject it: {refused}"
     );
 

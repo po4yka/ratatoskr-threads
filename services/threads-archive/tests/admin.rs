@@ -9,6 +9,7 @@ use metrics::{Key, Label, Metadata, Recorder as _};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tower::ServiceExt as _;
 
+use ratatoskr_service_runtime::Readiness;
 use ratatoskr_threads_archive_service::RuntimeState;
 
 type RenderMetrics = Box<dyn Fn() -> String + Send + Sync>;
@@ -64,13 +65,20 @@ async fn get_status(
     }
 }
 
+/// A process whose one supervised task works.
+fn ready_state() -> Arc<RuntimeState> {
+    let tasks = Readiness::new();
+    tasks.component("resolver").ready();
+    Arc::new(RuntimeState::new(tasks))
+}
+
 fn noop_metrics() -> RenderMetrics {
     Box::new(String::new)
 }
 
 #[tokio::test]
 async fn liveness_answers_200_in_starting_ready_and_draining_states() {
-    let state = Arc::new(RuntimeState::new());
+    let state = ready_state();
 
     let starting = get_status(Arc::clone(&state), noop_metrics(), "/health/live").await;
     assert_eq!(
@@ -95,7 +103,7 @@ async fn liveness_answers_200_in_starting_ready_and_draining_states() {
 
 #[tokio::test]
 async fn readiness_is_503_before_startup_200_after_and_503_while_draining() {
-    let state = Arc::new(RuntimeState::new());
+    let state = ready_state();
 
     let before = get_status(Arc::clone(&state), noop_metrics(), "/health/ready").await;
     assert_eq!(
@@ -154,6 +162,37 @@ async fn readiness_is_503_before_startup_200_after_and_503_while_draining() {
 }
 
 #[tokio::test]
+async fn a_supervised_task_that_stops_withdraws_readiness_until_it_works_again() {
+    let tasks = Readiness::new();
+    let (resolver, bus) = (tasks.component("resolver"), tasks.component("bus"));
+    let state = Arc::new(RuntimeState::new(tasks));
+    state.mark_startup_complete();
+    resolver.ready();
+    let waiting = get_status(Arc::clone(&state), noop_metrics(), "/health/ready").await;
+    assert_eq!(waiting.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        waiting.body,
+        "{\"state\":\"not_ready\",\"role\":\"archive\",\"checks\":[\
+         {\"name\":\"bus\",\"state\":\"fail\",\"reason\":\"starting\"},\
+         {\"name\":\"drain\",\"state\":\"pass\"},\
+         {\"name\":\"resolver\",\"state\":\"pass\"},\
+         {\"name\":\"startup\",\"state\":\"pass\"}]}"
+    );
+
+    bus.ready();
+    let up = get_status(Arc::clone(&state), noop_metrics(), "/health/ready").await;
+    assert_eq!(up.status, StatusCode::OK, "{}", up.body);
+    resolver.down("restarting");
+    let stopped = get_status(state, noop_metrics(), "/health/ready").await;
+    assert_eq!(stopped.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        stopped.body.contains("\"reason\":\"restarting\""),
+        "{}",
+        stopped.body
+    );
+}
+
+#[tokio::test]
 async fn metrics_returns_prometheus_text_containing_threads_build_info() {
     // A private recorder, not a global install: several router tests run in
     // one process, and only one global recorder may exist.
@@ -174,12 +213,7 @@ async fn metrics_returns_prometheus_text_containing_threads_build_info() {
         )
         .set(1.0);
 
-    let observed = get_status(
-        Arc::new(RuntimeState::new()),
-        Box::new(move || handle.render()),
-        "/metrics",
-    )
-    .await;
+    let observed = get_status(ready_state(), Box::new(move || handle.render()), "/metrics").await;
     assert_eq!(observed.status, StatusCode::OK);
     assert!(
         observed.body.contains("threads_build_info"),
@@ -198,7 +232,7 @@ async fn metrics_returns_prometheus_text_containing_threads_build_info() {
 
 #[tokio::test]
 async fn version_returns_name_version_git_sha_and_rust_version() {
-    let observed = get_status(Arc::new(RuntimeState::new()), noop_metrics(), "/version").await;
+    let observed = get_status(ready_state(), noop_metrics(), "/version").await;
     assert_eq!(observed.status, StatusCode::OK);
     assert!(
         observed.body.contains("ratatoskr-threads"),
@@ -223,7 +257,7 @@ async fn every_response_including_unknown_path_carries_no_store() {
         "/version",
         "/nope",
     ] {
-        let observed = get_status(Arc::new(RuntimeState::new()), noop_metrics(), path).await;
+        let observed = get_status(ready_state(), noop_metrics(), path).await;
         if path == "/nope" {
             assert_eq!(observed.status, StatusCode::NOT_FOUND, "{path}");
             assert!(

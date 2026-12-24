@@ -12,8 +12,8 @@ use ratatoskr_threads_archive::test_support::TestDatabase;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const REMOVED: &str = "social.source.removed.v1";
-const CAPTURED: &str = "social.source.captured.v1";
+const REMOVED: &str = "evt.social.source.removed.v1";
+const CAPTURED: &str = "evt.social.source.captured.v1";
 
 /// A resolved capture of `owner` over a post of its own, with its social source.
 async fn capture_with_source(pool: &PgPool, owner: Uuid, label: &str) -> (Uuid, Uuid, Uuid) {
@@ -59,6 +59,24 @@ async fn capture_with_source(pool: &PgPool, owner: Uuid, label: &str) -> (Uuid, 
     (post_id, capture_id, source_id)
 }
 
+/// Queues a captured fact of `owner` with `correlation`.
+async fn insert_fact(pool: &PgPool, owner: Uuid, correlation: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into threads_archive.outbox (message_id, subject, payload) values ($1, $2, $3)",
+    )
+    .bind(id)
+    .bind(CAPTURED)
+    .bind(serde_json::json!({
+        "tenant_id": format!("user:{owner}"),
+        "correlation_id": correlation,
+    }))
+    .execute(pool)
+    .await
+    .expect("the captured fact stores");
+    id
+}
+
 async fn delete(test: &TestDatabase, owner: Uuid, target: DeletionTarget) {
     DeletionStore::new(&test.database)
         .apply(DeletionRequest {
@@ -70,11 +88,11 @@ async fn delete(test: &TestDatabase, owner: Uuid, target: DeletionTarget) {
         .expect("the deletion succeeds");
 }
 
-/// `(event_id, payload, published, acknowledged)` of every removal row, by event id.
+/// `(message_id, payload, published, acknowledged)` of every removal row, oldest first.
 async fn removals(pool: &PgPool) -> Vec<(Uuid, serde_json::Value, bool, bool)> {
     sqlx::query_as(
-        "select event_id, payload, published_at is not null, acknowledged_at is not null \
-           from threads_archive.outbox_events where event_type = $1 order by event_id",
+        "select message_id, payload, published_at is not null, acknowledged_at is not null \
+           from threads_archive.outbox where subject = $1 order by position",
     )
     .bind(REMOVED)
     .fetch_all(pool)
@@ -88,34 +106,24 @@ async fn a_later_capture_deletion_keeps_an_earlier_unacknowledged_removal() {
     let pool = test.database.pool();
     let owner = Uuid::now_v7();
     let (_, first_capture, _) = capture_with_source(pool, owner, "first").await;
-    let (_, second_capture, _) = capture_with_source(pool, owner, "second").await;
+    let (second_post, second_capture, _) = capture_with_source(pool, owner, "second").await;
     // A fact filed under the capture the later deletion removes, so that deletion does run its
     // outbox cleanup over rows.
-    let captured_fact = Uuid::now_v7();
-    sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, occurred_at) \
-         values ($1, $2, 'capture', $3, '{}'::jsonb, now())",
-    )
-    .bind(captured_fact)
-    .bind(CAPTURED)
-    .bind(second_capture)
-    .execute(pool)
-    .await
-    .expect("the captured fact stores");
+    let captured_fact = insert_fact(pool, owner, &format!("capture:{second_capture}")).await;
+    let imported_fact = insert_fact(pool, owner, &format!("post:{second_post}")).await;
+    // The archive shares a post between owners, so the fact of another owner has the same
+    // correlation.
+    let foreign_fact = insert_fact(pool, Uuid::now_v7(), &format!("post:{second_post}")).await;
 
     delete(&test, owner, DeletionTarget::Capture(first_capture)).await;
     let earlier = removals(pool).await;
     assert_eq!(earlier.len(), 1, "the first deletion queued one removal");
-    // The removal was published and armed for resending but Knowledge has not answered.
-    sqlx::query(
-        "update threads_archive.outbox_events set published_at = now(), \
-         next_resend_at = now() + interval '10 minutes' where event_id = $1",
-    )
-    .bind(earlier[0].0)
-    .execute(pool)
-    .await
-    .expect("the removal is published");
+    // The removal was published but Knowledge has not answered.
+    sqlx::query("update threads_archive.outbox set published_at = now() where message_id = $1")
+        .bind(earlier[0].0)
+        .execute(pool)
+        .await
+        .expect("the removal is published");
     let published = removals(pool).await;
 
     delete(&test, owner, DeletionTarget::Capture(second_capture)).await;
@@ -131,16 +139,17 @@ async fn a_later_capture_deletion_keeps_an_earlier_unacknowledged_removal() {
         "its stored bytes and state are unchanged"
     );
     assert!(!kept.3, "it is still unacknowledged");
-    let fact: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.outbox_events where event_id = $1",
+    let facts: Vec<Uuid> = sqlx::query_scalar(
+        "select message_id from threads_archive.outbox where message_id = any($1)",
     )
-    .bind(captured_fact)
-    .fetch_one(pool)
+    .bind([captured_fact, imported_fact, foreign_fact])
+    .fetch_all(pool)
     .await
-    .expect("counting the captured fact");
+    .expect("reading the facts");
     assert_eq!(
-        fact, 0,
-        "the deletion did clean up the facts of the removed capture"
+        facts,
+        [foreign_fact],
+        "the deletion did clean up the facts of the removed source, and no other owner's"
     );
     test.cleanup().await.expect("cleanup must drop");
 }
@@ -163,8 +172,8 @@ async fn a_connection_deletion_keeps_every_removal_it_queued_unacknowledged() {
     .execute(pool)
     .await
     .expect("the connection stores");
-    // Three connection-only sources: the removal queued for the first one sits under the same
-    // aggregate (the account) that the cleanup of the second and third one filters on.
+    // Three connection-only sources, so that the cleanup of the second and the third one runs over
+    // the removal of the first one.
     for index in 0..3 {
         let post_id = Uuid::now_v7();
         sqlx::query(
@@ -203,7 +212,7 @@ async fn a_connection_deletion_keeps_every_removal_it_queued_unacknowledged() {
         "one removal per source survives the whole deletion"
     );
     for (_, payload, published, acknowledged) in &after {
-        assert_eq!(payload["event_type"], REMOVED);
+        assert_eq!(payload["event_type"], "social.source.removed.v1");
         assert!(!published && !acknowledged, "queued and unacknowledged");
     }
     test.cleanup().await.expect("cleanup must drop");

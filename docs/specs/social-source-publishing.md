@@ -68,7 +68,11 @@ The library stores the link; no consumer in the service reads `knowledge.analysi
 
 - The relay publishes `platform.operation.reported.v1`, `social.source.captured.v1`,
   `social.source.updated.v1` and `social.source.removed.v1` to `evt.` plus the event type. The database
-  refuses any other type in the outbox.
-- A failed publication records an attempt count, a failure class and the next attempt time, which starts at
-  1 second, doubles and stops at 5 minutes. Later rows are still published in the same pass. Then the worker
-  returns the failure and the process exits, as [`service-runtime`](service-runtime.md) describes.
+  refuses any other subject in the outbox.
+- A failed publication records an attempt count, a failure class and the time of the next attempt. The wait
+  starts at 2 seconds, doubles and stops at 5 minutes. Later rows are still published. The relay keeps running, and its readiness check
+  fails when a message keeps failing, as [`service-runtime`](service-runtime.md) describes.
+- A message that is larger than the broker accepts is never tried again. It stays in the outbox with
+  `undeliverable_at`, and `threads_outbox_undeliverable` counts it.
+- A published row is deleted after 7 days, except a
+  [removal without an acknowledgement](removal-acknowledgement.md#deletion-of-old-rows).

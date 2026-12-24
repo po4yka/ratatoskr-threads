@@ -23,21 +23,20 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use ratatoskr_service_runtime::{ComponentState, Readiness};
 use serde::Serialize;
 
 mod read_api;
 /// Periodic own-account synchronization scheduling primitives.
 pub mod scheduler;
-/// Supervision of the background workers whose early return is a service fault.
-pub mod workers;
 
 pub use read_api::product_router;
 
-/// The dependency or worker has not reported anything.
+/// No probe has asked the database yet.
 const ABSENT: u8 = 0;
-/// The dependency answered or the worker is running.
+/// The database answered the last probe.
 const UP: u8 = 1;
-/// The dependency did not answer or the worker has stopped.
+/// The database did not answer the last probe.
 const DOWN: u8 = 2;
 
 /// The deployable role this process serves, one of one.
@@ -45,32 +44,27 @@ pub const ROLE: &str = "archive";
 
 /// Shared process lifecycle used by readiness computation.
 ///
-/// Readiness is startup, drain and the background workers; a dependency that
-/// flaps must not flap a process that is still accepting work correctly, so
-/// what the last database probe found is REPORTED in the check list instead.
-/// A background worker is different: one that has returned cannot come back
-/// without a restart, so its check fails readiness for good.
+/// Readiness is startup, drain and the components of the supervised tasks. A task that stops makes
+/// its component fail until the supervisor has started it again. What the last database probe
+/// found is only REPORTED in the check list: the tasks that need the database fail by themselves.
 #[derive(Debug)]
 pub struct RuntimeState {
     startup_complete: AtomicBool,
     draining: AtomicBool,
     database: AtomicU8,
-    bus: AtomicU8,
-    resolver: AtomicU8,
-    deletion_acks: AtomicU8,
+    tasks: Readiness,
 }
 
 impl RuntimeState {
-    /// A process that has bound nothing yet: readiness fails, liveness does not.
+    /// A process that has bound nothing yet: readiness fails, liveness does not. `tasks` holds the
+    /// components of the supervised tasks.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new(tasks: Readiness) -> Self {
         Self {
             startup_complete: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             database: AtomicU8::new(ABSENT),
-            bus: AtomicU8::new(ABSENT),
-            resolver: AtomicU8::new(ABSENT),
-            deletion_acks: AtomicU8::new(ABSENT),
+            tasks,
         }
     }
 
@@ -96,46 +90,12 @@ impl RuntimeState {
             .store(if reachable { UP } else { DOWN }, Ordering::Release);
     }
 
-    /// Record whether the NATS worker (command consumer and outbox relay) is running.
-    ///
-    /// Set `true` once the worker is started and `false` as soon as it returns
-    /// before an orderly shutdown; readiness then fails.
-    pub fn set_bus_ready(&self, ready: bool) {
-        self.bus
-            .store(if ready { UP } else { DOWN }, Ordering::Release);
-    }
-
-    /// Record whether the capture resolver is running; see [`Self::set_bus_ready`].
-    pub fn set_resolver_ready(&self, ready: bool) {
-        self.resolver
-            .store(if ready { UP } else { DOWN }, Ordering::Release);
-    }
-
-    /// Record whether the consumer of Knowledge's deletion acknowledgements is running; see
-    /// [`Self::set_bus_ready`]. Only the consumer is a readiness fact: whether Knowledge answers
-    /// is not.
-    pub fn set_deletion_acks_ready(&self, ready: bool) {
-        self.deletion_acks
-            .store(if ready { UP } else { DOWN }, Ordering::Release);
-    }
-
-    /// Record that `kind` returned before an orderly shutdown: readiness fails.
-    pub fn worker_stopped(&self, kind: workers::WorkerKind) {
-        match kind {
-            workers::WorkerKind::Bus => self.set_bus_ready(false),
-            workers::WorkerKind::Resolver => self.set_resolver_ready(false),
-            workers::WorkerKind::DeletionAcks => self.set_deletion_acks_ready(false),
-        }
-    }
-
     /// Whether new work may be routed to this process.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.startup_complete.load(Ordering::Acquire)
             && !self.draining.load(Ordering::Acquire)
-            && self.bus.load(Ordering::Acquire) != DOWN
-            && self.resolver.load(Ordering::Acquire) != DOWN
-            && self.deletion_acks.load(Ordering::Acquire) != DOWN
+            && self.tasks.is_ready()
     }
 
     /// The readiness checks, sorted by name so two consecutive bodies are
@@ -149,91 +109,53 @@ impl RuntimeState {
         let draining = self.draining.load(Ordering::Acquire);
         let started = self.startup_complete.load(Ordering::Acquire);
         let mut checks = vec![
-            Check {
-                name: CheckName::Drain,
-                state: pass(!draining),
-                reason: draining.then_some(CheckReason::ShutdownRequested),
-            },
-            Check {
-                name: CheckName::Startup,
-                state: pass(started),
-                reason: (!started).then_some(CheckReason::StartupIncomplete),
-            },
+            Check::new("drain", draining.then_some("shutdown_requested")),
+            Check::new("startup", (!started).then_some("startup_incomplete")),
         ];
-
-        if self.database.load(Ordering::Acquire) != ABSENT {
-            let up = self.database.load(Ordering::Acquire) == UP;
-            checks.push(Check {
-                name: CheckName::Database,
-                state: pass(up),
-                reason: (!up).then_some(CheckReason::DependencyUnavailable),
-            });
+        let database = self.database.load(Ordering::Acquire);
+        if database != ABSENT {
+            let failure = (database == DOWN).then_some("dependency_unavailable");
+            checks.push(Check::new("database", failure));
         }
-        for (name, worker) in [
-            (CheckName::Bus, &self.bus),
-            (CheckName::DeletionAcks, &self.deletion_acks),
-            (CheckName::Resolver, &self.resolver),
-        ] {
-            let state = worker.load(Ordering::Acquire);
-            if state != ABSENT {
-                checks.push(Check {
-                    name,
-                    state: pass(state == UP),
-                    reason: (state != UP).then_some(CheckReason::WorkerStopped),
-                });
-            }
-        }
-
-        checks.sort_unstable_by_key(|check| check.name);
+        checks.extend(self.tasks.components().into_iter().map(|(name, state)| {
+            let failure = match state {
+                ComponentState::Ready => None,
+                ComponentState::Down(reason) => Some(reason),
+                _ => Some("unknown"),
+            };
+            Check::new(name, failure)
+        }));
+        checks.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         checks
-    }
-}
-
-impl Default for RuntimeState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn pass(subject: bool) -> CheckState {
-    if subject {
-        CheckState::Pass
-    } else {
-        CheckState::Fail
     }
 }
 
 /// One readiness check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
-    /// The logical name of the subject.
-    pub name: CheckName,
+    /// The logical name of the subject: a fixed name of this service or of a supervised task,
+    /// never a hostname, port, DSN or driver message.
+    pub name: String,
     /// Whether the subject passes.
     pub state: CheckState,
-    /// Why it does not, when it does not.
+    /// The fixed class of the failure. NEVER a formatted dependency error: a driver message can
+    /// carry a host, a port and sometimes a password.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<CheckReason>,
+    pub reason: Option<&'static str>,
 }
 
-/// A logical token from a closed set. Never a hostname, port, DSN or driver
-/// message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum CheckName {
-    /// The NATS worker is running. Present once it was started.
-    Bus,
-    /// The database answers. Present only when one is configured.
-    Database,
-    /// The consumer of Knowledge's deletion acknowledgements is running. Present once it was
-    /// started.
-    DeletionAcks,
-    /// No shutdown signal has arrived.
-    Drain,
-    /// The capture resolver is running. Present once it was started.
-    Resolver,
-    /// Configuration, telemetry and every configured listener are up.
-    Startup,
+impl Check {
+    fn new(name: impl Into<String>, failure: Option<&'static str>) -> Self {
+        Self {
+            name: name.into(),
+            state: if failure.is_none() {
+                CheckState::Pass
+            } else {
+                CheckState::Fail
+            },
+            reason: failure,
+        }
+    }
 }
 
 /// Whether one check passes.
@@ -244,22 +166,6 @@ pub enum CheckState {
     Pass,
     /// The subject is not healthy.
     Fail,
-}
-
-/// A closed set of failure reasons. NEVER a formatted dependency error: a
-/// driver message can carry a host, a port and sometimes a password.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum CheckReason {
-    /// The process has not finished binding its listeners.
-    StartupIncomplete,
-    /// A shutdown signal arrived and this instance is draining.
-    ShutdownRequested,
-    /// The last probe of the database did not answer.
-    DependencyUnavailable,
-    /// A background worker returned before an orderly shutdown.
-    WorkerStopped,
 }
 
 /// The Prometheus text exposition format the `metrics` crate renders.
@@ -310,7 +216,7 @@ async fn ready(State(state): State<Arc<AdminState>>) -> Response {
     };
     (
         status,
-        Json(Readiness {
+        Json(ReadinessBody {
             state: if ready { "ready" } else { "not_ready" },
             role: ROLE,
             checks: state.runtime.checks(),
@@ -360,7 +266,7 @@ struct Liveness {
 
 /// `GET /health/ready`.
 #[derive(Serialize)]
-struct Readiness {
+struct ReadinessBody {
     /// `ready` | `not_ready`.
     state: &'static str,
     /// The deployable role.

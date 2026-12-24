@@ -565,15 +565,18 @@ async fn remove_final_owner_source(
     .fetch_all(&mut **transaction)
     .await
     .map_err(PersistenceError::Query)?;
+    // A fact names its capture or its post as the correlation, and a report names its capture as
+    // the aggregate.
+    let mut queued_under = vec![format!("post:{post_id}")];
+    queued_under.extend(capture_id.map(|id| format!("capture:{id}")));
     for source_id in source_ids {
         sqlx::query(
-            "delete from threads_archive.outbox_events \
-             where aggregate_id in ($1, $2) and event_type <> 'social.source.removed.v1'",
+            "delete from threads_archive.outbox \
+             where payload ->> 'tenant_id' = $1 and subject <> 'evt.social.source.removed.v1' \
+               and (payload ->> 'correlation_id' = any($2) or payload ->> 'aggregate_id' = any($2))",
         )
-        .bind(match request.target {
-            DeletionTarget::Capture(id) | DeletionTarget::Connection(id) => id,
-        })
-        .bind(post_id)
+        .bind(format!("user:{}", request.user_ref))
+        .bind(&queued_under)
         .execute(&mut **transaction)
         .await
         .map_err(PersistenceError::Query)?;
@@ -582,13 +585,6 @@ async fn remove_final_owner_source(
             request.user_ref,
             source_id,
             request.operation_id,
-            match request.target {
-                DeletionTarget::Capture(_) => "capture",
-                DeletionTarget::Connection(_) => "account",
-            },
-            match request.target {
-                DeletionTarget::Capture(id) | DeletionTarget::Connection(id) => id,
-            },
         )
         .await
         .map_err(|_| PrivacyDeletionError::Publication)?;
@@ -771,16 +767,16 @@ pub enum OwnedDataClass {
     ExportReprocessingRuns,
     /// `threads_archive.export_runs`.
     ExportRuns,
-    /// `threads_archive.inbox_events`.
-    InboxEvents,
+    /// `threads_archive.inbox`.
+    Inbox,
     /// `threads_archive.library_posts`.
     LibraryPosts,
     /// `threads_archive.local_source_removals`.
     LocalSourceRemovals,
     /// `threads_archive.media`.
     Media,
-    /// `threads_archive.outbox_events`.
-    OutboxEvents,
+    /// `threads_archive.outbox`.
+    Outbox,
     /// `threads_archive.post_relations`.
     PostRelations,
     /// `threads_archive.post_revisions`.

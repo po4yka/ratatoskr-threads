@@ -5,18 +5,20 @@
 //!
 //! Sequence, in this order and no other: load configuration, install
 //! telemetry, refuse to start without a database, connect, apply the schema,
-//! bind the operator and the product listener, mark readiness — then serve until SIGTERM or
-//! SIGINT and drain within the configured bound.
+//! bind the operator and the product listener — then serve until SIGTERM or SIGINT and drain within
+//! the configured bound. The supervised tasks run beside the listeners: a task that stops withdraws
+//! readiness and starts again, and the tasks of the bus start with the first connection to it.
 //!
 //! Exit codes: `0` clean run; `1` runtime startup failure; `78`
 //! (`EX_CONFIG`) configuration unreadable or invalid.
 
-use std::future::{Future, IntoFuture as _};
+use std::future::IntoFuture as _;
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ratatoskr_service_runtime::{BoxError, Component, Readiness, Supervisor, connect_when_up};
 use secrecy::ExposeSecret as _;
 
 use ratatoskr_threads_archive::capture_resolution::{CaptureResolver, ResolverPolicy};
@@ -24,14 +26,12 @@ use ratatoskr_threads_archive::data_export_reprocessing::{
     ReprocessClassification, ReprocessInput, ReprocessReport, ReprocessingStore,
     SUPPORTED_REPROCESSING_PARSER,
 };
-use ratatoskr_threads_archive::deletion_acks;
-use ratatoskr_threads_archive::nats::{self, NatsConnection};
+use ratatoskr_threads_archive::nats;
 use ratatoskr_threads_archive::public_resolution::{ApprovedOembedClient, RawObjectStore};
-use ratatoskr_threads_archive::removal_acknowledgement::ResendPolicy;
 use ratatoskr_threads_archive::telemetry::SERVICE_NAME;
-use ratatoskr_threads_archive::{Config, Database, PublicResolutionConfig};
+use ratatoskr_threads_archive::{BusConfig, Config, Database, PublicResolutionConfig};
 use ratatoskr_threads_archive_service::RuntimeState;
-use ratatoskr_threads_archive_service::workers::{self, Worker, WorkerKind};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// How often the prober copies the database answer into the readiness facts.
@@ -39,13 +39,6 @@ use uuid::Uuid;
 /// Long enough that the probe is not itself load; short enough that a
 /// readiness state is never more than one scrape interval stale.
 const DATABASE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// How long a worker may take to stop on an orderly shutdown.
-const WORKER_STOP_GRACE: Duration = Duration::from_secs(5);
-
-/// How long the operator plane keeps answering after a worker returned early, so that a probe or a
-/// scrape observes the failed readiness before the process exits non-zero.
-const FAILURE_LINGER: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -396,26 +389,24 @@ async fn tokio_main() -> Result<(), ExitCode> {
         ExitCode::FAILURE
     })?;
 
-    let connection = connect_bus(&config.bus).await?;
-    let mut bus = spawn_nats_consumer(
-        connection.clone(),
-        database.clone(),
-        config.tombstone.resend_policy(),
-    )
-    .await?;
-    let mut acks = spawn_deletion_acks(connection, database.clone()).await?;
-    let mut resolver = spawn_capture_resolver(&config.public_resolution, database.clone()).await?;
+    let resolver = capture_resolver(&config.public_resolution, database.clone()).await?;
 
-    let runtime = Arc::new(RuntimeState::new());
+    let readiness = Readiness::new();
+    let bus = readiness.component("bus");
+    let runtime = Arc::new(RuntimeState::new(readiness.clone()));
     let listener = bind(config.admin.listen_address, "operator").await?;
     let product_listener = bind(config.api.listen_address, "product").await?;
 
     // The first probe happens before readiness flips, so the process never
     // reports itself ready over an unverified dependency.
     let prober = spawn_database_prober(database.clone(), Arc::clone(&runtime));
-    runtime.set_bus_ready(true);
-    runtime.set_deletion_acks_ready(true);
-    runtime.set_resolver_ready(true);
+    let stop = CancellationToken::new();
+    let mut tasks = Supervisor::new(readiness, stop.clone());
+    tasks.spawn("resolver", move |attempt| {
+        let resolver = Arc::clone(&resolver);
+        async move { resolver.run(attempt).await }
+    });
+    nats::spawn_outbox_upkeep(&mut tasks, &database, config.tombstone.resend_policy());
     runtime.mark_startup_complete();
     tracing::info!(
         admin = %config.admin.listen_address,
@@ -424,29 +415,40 @@ async fn tokio_main() -> Result<(), ExitCode> {
     );
 
     let metrics_handle = guard.metrics_handle();
-    let serve_result = serve(
+    let server = serve(
         listener,
         product_listener,
         Arc::clone(&runtime),
-        database,
+        &database,
         move || metrics_handle.render(),
-        Duration::from_millis(config.limits.shutdown_timeout_ms),
-        async {
-            tokio::select! {
-                kind = bus.exited() => kind,
-                kind = acks.exited() => kind,
-                kind = resolver.exited() => kind,
-            }
-        },
-    )
-    .await;
-
+        stop.clone(),
+    );
+    let window = Duration::from_millis(config.limits.shutdown_timeout_ms);
+    let bus_tasks = run_bus_tasks(&mut tasks, &config.bus, &database, &bus, &stop);
+    tokio::pin!(server);
+    let stopped = tokio::select! {
+        result = &mut server => result.and(Err("a listener stopped before the shutdown".into())),
+        result = shutdown_signal() => result.map_err(Into::into),
+        Err(error) = bus_tasks => Err(error),
+    };
+    // Readiness fails immediately. The listeners finish the requests they have, and each task its
+    // unit of work, within one window.
+    runtime.begin_draining();
+    stop.cancel();
+    let result = if stopped.is_ok() {
+        let (listeners, drained) =
+            tokio::join!(tokio::time::timeout(window, server), tasks.drain(window));
+        listeners
+            .map_err(|_elapsed| "a listener did not stop within the shutdown bound".into())
+            .flatten()
+            .and(drained.map_err(BoxError::from))
+    } else {
+        stopped.and(tasks.drain(window).await.map_err(Into::into))
+    };
     prober.abort();
-    resolver.stop(WORKER_STOP_GRACE).await;
-    acks.stop(WORKER_STOP_GRACE).await;
-    bus.stop(WORKER_STOP_GRACE).await;
+    database.close().await;
 
-    match serve_result {
+    match result {
         Ok(()) => {
             guard.shutdown();
             Ok(())
@@ -458,66 +460,34 @@ async fn tokio_main() -> Result<(), ExitCode> {
     }
 }
 
-/// Connects the one broker identity that both bus workers share.
-async fn connect_bus(
-    bus: &ratatoskr_threads_archive::BusConfig,
-) -> Result<NatsConnection, ExitCode> {
-    match bus.nkey_seed_path.as_deref() {
-        Some(seed_path) => NatsConnection::connect_with_nkey(&bus.url, seed_path).await,
-        None => NatsConnection::connect(&bus.url).await,
-    }
-    .map_err(|error| {
-        tracing::error!(%error, "the NATS connection could not be established");
-        ExitCode::FAILURE
+/// Connects to the bus when it is up and starts the relay and both consumers, then waits for the
+/// shutdown. Until then the read routes are served and `component` reports `disconnected`.
+async fn run_bus_tasks(
+    tasks: &mut Supervisor,
+    config: &BusConfig,
+    database: &Database,
+    component: &Component,
+    stop: &CancellationToken,
+) -> Result<(), BoxError> {
+    let connected = connect_when_up(component, stop, || {
+        Box::pin(nats::connect(&config.url, config.nkey_seed_path.as_deref()))
     })
+    .await;
+    if let Some(client) = connected {
+        nats::spawn_bus_tasks(tasks, &client, database)?;
+    }
+    stop.cancelled().await;
+    Ok(())
 }
 
-async fn spawn_nats_consumer(
-    connection: NatsConnection,
-    database: Database,
-    resend: ResendPolicy,
-) -> Result<Worker, ExitCode> {
-    nats::ensure_command_consumer(&connection)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "the NATS command consumer is not deployable");
-            ExitCode::FAILURE
-        })?;
-    Ok(workers::spawn(WorkerKind::Bus, move |stop| async move {
-        nats::run(&connection, &database, resend, stop).await
-    }))
-}
-
-/// Starts the consumer of Knowledge's deletion acknowledgements after verifying that Edge
-/// provisioned its durable as specified.
-async fn spawn_deletion_acks(
-    connection: NatsConnection,
-    database: Database,
-) -> Result<Worker, ExitCode> {
-    deletion_acks::ensure_acks_consumer(&connection)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "the deletion-acknowledgement consumer is not deployable");
-            ExitCode::FAILURE
-        })?;
-    Ok(workers::spawn(
-        WorkerKind::DeletionAcks,
-        move |stop| async move {
-            deletion_acks::consume_deletion_acks(&connection, &database, stop)
-                .await
-                .map(|_summary| ())
-        },
-    ))
-}
-
-/// Starts the capture resolver that completes accepted captures.
+/// Builds the capture resolver that completes accepted captures.
 ///
 /// The configuration guarantees the raw evidence root whenever the bus is configured, so a missing
 /// one here is a refusal to start rather than a silent no-op.
-async fn spawn_capture_resolver(
+async fn capture_resolver(
     config: &PublicResolutionConfig,
     database: Database,
-) -> Result<Worker, ExitCode> {
+) -> Result<Arc<CaptureResolver>, ExitCode> {
     let Some(root) = config.raw_object_root.clone() else {
         eprintln!(
             "{SERVICE_NAME}: refusing to start without RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT"
@@ -532,7 +502,7 @@ async fn spawn_capture_resolver(
         tracing::error!(%error, "the public oEmbed client could not be built");
         ExitCode::FAILURE
     })?;
-    let resolver = CaptureResolver::new(
+    Ok(Arc::new(CaptureResolver::new(
         database,
         client,
         RawObjectStore::new(root),
@@ -541,11 +511,7 @@ async fn spawn_capture_resolver(
             batch_size: config.batch_size,
             poll_interval: Duration::from_millis(config.poll_interval_ms),
         },
-    );
-    Ok(workers::spawn(
-        WorkerKind::Resolver,
-        move |stop| async move { resolver.run(stop).await },
-    ))
+    )))
 }
 
 async fn bind(
@@ -560,69 +526,27 @@ async fn bind(
         })
 }
 
-/// Serves the operator plane and the read routes until a shutdown signal, a server failure, or a background worker
-/// returning early; the last of these is an error.
+/// Serves the operator plane and the read routes until `stop`, then finishes the open requests.
 async fn serve(
     listener: tokio::net::TcpListener,
     product_listener: tokio::net::TcpListener,
     runtime: Arc<RuntimeState>,
-    database: Database,
+    database: &Database,
     render_metrics: impl Fn() -> String + Send + Sync + 'static,
-    shutdown_timeout: Duration,
-    worker_exit: impl Future<Output = WorkerKind>,
-) -> Result<(), String> {
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    stop: CancellationToken,
+) -> Result<(), BoxError> {
     let serve_one = |listener, router| {
-        let mut shutdown = shutdown_rx.clone();
         axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ignored = shutdown.wait_for(|requested| *requested).await;
-            })
+            .with_graceful_shutdown(stop.clone().cancelled_owned())
             .into_future()
     };
-    let admin = ratatoskr_threads_archive_service::admin_router(runtime.clone(), render_metrics);
+    let admin = ratatoskr_threads_archive_service::admin_router(runtime, render_metrics);
     let product = ratatoskr_threads_archive_service::product_router(database.clone());
-    let server = async {
-        tokio::try_join!(
-            serve_one(listener, admin),
-            serve_one(product_listener, product)
-        )
-        .map(|_stopped| ())
-    };
-    tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => {
-            database.close().await;
-            result.map_err(|error| error.to_string())
-        }
-        result = shutdown_signal() => {
-            result.map_err(|error| error.to_string())?;
-            // Readiness fails immediately; the listener stays open through
-            // the drain window so in-flight requests finish.
-            runtime.begin_draining();
-            let _ignored = shutdown_tx.send(true);
-            if tokio::time::timeout(shutdown_timeout, &mut server).await.is_err() {
-                database.close().await;
-                return Err("a listener did not stop within the shutdown bound".to_owned());
-            }
-            database.close().await;
-            Ok(())
-        }
-        kind = worker_exit => {
-            tracing::error!(worker = %kind, "a background worker returned before shutdown; reporting not ready and exiting");
-            runtime.worker_stopped(kind);
-            // The failed readiness is the signal an operator or load balancer acts on, so keep
-            // answering it for a moment before the process leaves.
-            let still_serving = tokio::time::timeout(FAILURE_LINGER, &mut server).await.is_err();
-            if still_serving {
-                runtime.begin_draining();
-                let _ignored = shutdown_tx.send(true);
-                let _ignored = tokio::time::timeout(shutdown_timeout, &mut server).await;
-            }
-            database.close().await;
-            Err(format!("the {kind} worker returned before shutdown"))
-        }
-    }
+    tokio::try_join!(
+        serve_one(listener, admin),
+        serve_one(product_listener, product)
+    )?;
+    Ok(())
 }
 
 /// Copies the database answer into readiness forever.

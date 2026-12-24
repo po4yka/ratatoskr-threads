@@ -1954,6 +1954,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratatoskr-service-runtime"
+version = "0.1.0"
+source = "git+https://github.com/po4yka/ratatoskr-contracts.git?rev=3f09d3dba65ec74a8ed434bce2c76ffdbeb46c34#3f09d3dba65ec74a8ed434bce2c76ffdbeb46c34"
+dependencies = [
+ "async-nats",
+ "futures-util",
+ "ratatoskr-event-envelope",
+ "ratatoskr-identifiers",
+ "ratatoskr-operation-contracts",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ratatoskr-social-contracts"
 version = "0.1.0"
 source = "git+https://github.com/po4yka/ratatoskr-contracts.git?rev=3f09d3dba65ec74a8ed434bce2c76ffdbeb46c34#3f09d3dba65ec74a8ed434bce2c76ffdbeb46c34"
@@ -1986,6 +2006,7 @@ dependencies = [
  "ratatoskr-event-envelope",
  "ratatoskr-identifiers",
  "ratatoskr-operation-contracts",
+ "ratatoskr-service-runtime",
  "ratatoskr-social-contracts",
  "ratatoskr-threads-archive",
  "reqwest",
@@ -1997,6 +2018,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -2016,6 +2038,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "ratatoskr-error-contracts",
  "ratatoskr-identifiers",
+ "ratatoskr-service-runtime",
  "ratatoskr-threads-archive",
  "secrecy",
  "serde",
@@ -2023,6 +2046,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing",
  "uuid",
