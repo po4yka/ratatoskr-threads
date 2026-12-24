@@ -16,6 +16,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
+
+mod ports;
+
+use ports::free_port;
 use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url, raw_object_root};
 use uuid::Uuid;
 
@@ -73,11 +77,6 @@ impl Drop for PrivateBroker {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.directory);
     }
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind((HOST, 0)).expect("a free port exists");
-    listener.local_addr().expect("a bound address").port()
 }
 
 /// One minimal HTTP/1.1 GET over raw TCP, closing after one response.

@@ -3,10 +3,12 @@
 //! cleanly on SIGTERM.
 
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod ports;
+
+use ports::free_port;
 use ratatoskr_threads_archive::test_support::{TestDatabase, nats_url, raw_object_root};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ratatoskr-threads-archive");
@@ -14,18 +16,6 @@ const READY_TIMEOUT: Duration = Duration::from_mins(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the service may take to notice a vanished broker.
 const BUS_LOSS_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Reserves a free loopback port for the operator listener.
-#[expect(
-    clippy::expect_used,
-    reason = "boot-test helper: an unreservable port is the failure under test"
-)]
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port exists");
-    let port = listener.local_addr().expect("a bound address").port();
-    drop(listener);
-    port
-}
 
 /// One minimal HTTP/1.1 GET over raw TCP, closing after one response.
 fn http_get(port: u16, path: &str) -> Option<(u16, String)> {
@@ -44,7 +34,10 @@ async fn spawn_service(database_url: &str, admin_port: u16) -> Child {
     spawn_service_on(database_url, admin_port, free_port(), &nats_url()).await
 }
 
-#[expect(clippy::expect_used, reason = "boot-test helper; see free_port")]
+#[expect(
+    clippy::expect_used,
+    reason = "boot-test helper: a failed step is a failed test"
+)]
 async fn spawn_service_on(
     database_url: &str,
     admin_port: u16,
@@ -125,7 +118,10 @@ async fn ensure_edge_provisioning() {
 }
 
 #[cfg(unix)]
-#[expect(clippy::expect_used, reason = "boot-test helper; see free_port")]
+#[expect(
+    clippy::expect_used,
+    reason = "boot-test helper: a failed step is a failed test"
+)]
 fn send_sigterm(child: &Child) {
     Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -366,7 +362,10 @@ async fn forward(mut inbound: tokio::net::TcpStream, upstream: String) {
 }
 
 impl BrokerProxy {
-    #[expect(clippy::expect_used, reason = "boot-test helper; see free_port")]
+    #[expect(
+        clippy::expect_used,
+        reason = "boot-test helper: a failed step is a failed test"
+    )]
     async fn start(upstream_url: &str, port: u16) -> Self {
         let upstream = upstream_url.trim_start_matches("nats://").to_owned();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -455,6 +454,8 @@ async fn a_service_that_starts_before_the_bus_serves_reads_and_stops_cleanly() {
     let deadline = Instant::now() + READY_TIMEOUT;
     let mut body = String::new();
     while Instant::now() < deadline && !body.contains("disconnected") {
+        let exited = child.try_wait().expect("the child can be polled");
+        assert_eq!(exited, None, "the service runs without the bus");
         body = http_get(admin, "/health/ready").map_or_else(String::new, |(status, body)| {
             assert_eq!(status, 503, "{body}");
             body
