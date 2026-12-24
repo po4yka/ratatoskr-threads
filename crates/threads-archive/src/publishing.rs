@@ -207,6 +207,8 @@ async fn append_origin_fact(
             event_id,
             &SocialSourceUpdated {
                 source: snapshot,
+                // This service ends the operation of a capture itself, see `capture_resolution`.
+                operation_id: None,
                 extensions: Extensions::default(),
             },
             &source_id,
@@ -218,6 +220,8 @@ async fn append_origin_fact(
             event_id,
             &SocialSourceCaptured {
                 source: snapshot,
+                // This service ends the operation of a capture itself, see `capture_resolution`.
+                operation_id: None,
                 extensions: Extensions::default(),
             },
             &source_id,
@@ -597,6 +601,7 @@ fn acquisition_method(value: &str, capture_id: Uuid) -> Result<AcquisitionMethod
         "data_export" => Ok(AcquisitionMethod::DataExport),
         "share_extension" => Ok(AcquisitionMethod::ShareExtension),
         "browser_extension" => Ok(AcquisitionMethod::BrowserExtension),
+        "sent_link" => Ok(AcquisitionMethod::SentLink),
         "public_resolution" => Ok(AcquisitionMethod::PublicResolution),
         other => Err(PublishError::ContractViolation {
             capture_id,

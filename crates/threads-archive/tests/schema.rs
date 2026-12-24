@@ -56,10 +56,11 @@ const INSERT_RELATION: &str = "insert into threads_archive.post_relations \
      (relation_id, referencing_post_id, target_post_id, target_provider_post_id, target_permalink, relation_kind) \
      values ($1, $2, $3, $4, $5, $6)";
 
-const ACQUISITIONS: [&str; 7] = [
+const ACQUISITIONS: [&str; 8] = [
     "official_api",
     "share_extension",
     "browser_extension",
+    "sent_link",
     "telegram_capture",
     "public_resolution",
     "data_export",

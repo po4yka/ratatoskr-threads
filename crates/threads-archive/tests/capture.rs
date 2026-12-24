@@ -68,6 +68,12 @@ fn every_documented_lane_pair_builds_a_validated_request() {
             "https://www.threads.net/@user/post/XyZw",
         ),
         (
+            CaptureMethod::SentLink,
+            ClientSource::SentLink,
+            "https://www.threads.net/@user/post/LiNk",
+            "https://www.threads.net/@user/post/LiNk",
+        ),
+        (
             CaptureMethod::TelegramCapture,
             ClientSource::Telegram,
             "https://threads.net/@tg.user/post/t9Code",
@@ -103,6 +109,11 @@ fn a_mismatched_pairing_is_refused_naming_the_pairing_rule() {
             CaptureMethod::ShareExtension,
             ClientSource::Telegram,
             "share_extension must pair with a share-target client",
+        ),
+        (
+            CaptureMethod::SentLink,
+            ClientSource::BrowserExtension,
+            "sent_link must pair with sent_link",
         ),
         (
             CaptureMethod::TelegramCapture,

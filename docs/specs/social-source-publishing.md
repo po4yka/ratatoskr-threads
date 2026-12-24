@@ -17,6 +17,13 @@ result links back to the exact version that Knowledge analysed.
 - A post without a text gives a snapshot without `text`. Its completeness is `partial`, with the warning
   `social.source.text_not_available`. This is every post that only public resolution describes, so a consumer
   gets a saved link and nothing to analyse. A snapshot with a text is `complete`.
+- A capture by link never replaces a text that a Data Export of the owner gave. The post row keeps it, and the
+  fact of the capture carries it with the provenance of the capture.
+- Each fact, a removal included, has a new `event_id`: a UUIDv7 made when the fact is recorded. It never
+  comes from `captured_at` or from the command, because Knowledge orders a removal against a capture by the
+  time in it.
+- No fact carries `operation_id`, because this service ends each operation itself. See
+  [capture resolution](capture-resolution.md#outcomes).
 - The archive shares its post records between owners. The text and the relations of a fact come from the
   captures and Data Exports of its owner, or from the official API for a post of the owner's own account. An
   export archive is evidence only for the owner who supplied it. What another owner imported or connected

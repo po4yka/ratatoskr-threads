@@ -1,6 +1,6 @@
 # Capture resolution
 
-How an accepted browser capture is resolved through the public oEmbed endpoint, which failures are retried,
+How an accepted capture is resolved through the public oEmbed endpoint, which failures are retried,
 and how each Platform operation gets exactly one terminal report.
 
 ## Intake
@@ -12,7 +12,7 @@ and how each Platform operation gets exactly one terminal report.
 
 | Delivery | Result |
 |---|---|
-| A Threads command with a known owner and operation that this service cannot map: a permalink outside the Threads policy, wider acquisition or authority, an unusable capture time or idempotency digest | One transaction writes the inbox marker `rejected` and one `failed` report `social.source.unavailable`, not retryable, owned by the command's tenant and caused by the command. The delivery is terminated after the commit. No capture exists, and a redelivery adds nothing. |
+| A Threads command with a known owner and operation that this service cannot map: a permalink outside the Threads policy, an acquisition other than `browser_extension` or `sent_link`, another authority, an unusable capture time or idempotency digest | One transaction writes the inbox marker `rejected` and one `failed` report `social.source.unavailable`, not retryable, owned by the command's tenant and caused by the command. The delivery is terminated after the commit. No capture exists, and a redelivery adds nothing. |
 | A payload that does not decode as a Threads capture command, a command of another provider, or a Threads command without a tenant | Terminated at the broker, with no report and no capture |
 | The inbox transaction fails | Negative acknowledgement with a 2-second delay. The consumer keeps running, and the command completes on redelivery. |
 
@@ -34,6 +34,9 @@ and how each Platform operation gets exactly one terminal report.
 | Last allowed transient failure | stays `accepted`, with a `resolver_failed` row and no tombstone | `failed`, `social.source.unavailable`, retryable |
 | Resolved, but its source is gone | unchanged, and the post is not fetched | `failed`, `social.source.unavailable`, not retryable |
 
+- A valid observation has no text. Threads ends the operation itself with the stage `capture_preserved`, and the
+  fact has no `operation_id`, so Knowledge ends nothing. This also holds when an import of the owner gave the
+  text.
 - Each operation gets exactly one terminal report, and `operation_reported_at` is set in the same
   transaction. A later run adds nothing.
 - Planned: a terminal report for a second command that reuses an idempotency key of the owner. Today it joins

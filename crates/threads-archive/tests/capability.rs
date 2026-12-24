@@ -13,10 +13,11 @@ use ratatoskr_threads_archive::capability::{
 };
 
 /// The `AcquisitionMethod` vocabulary of `ratatoskr-social-contracts@fb88f94`.
-const CONTRACT_ACQUISITION_METHODS: [&str; 6] = [
+const CONTRACT_ACQUISITION_METHODS: [&str; 7] = [
     "official_api",
     "share_extension",
     "browser_extension",
+    "sent_link",
     "public_resolution",
     "data_export",
     "legacy_import",
@@ -53,7 +54,12 @@ fn documented_matrix() -> [Expected; 5] {
     [
         Expected {
             mode: ExplicitCapture,
-            wire_methods: &["share_extension", "browser_extension", "telegram_capture"],
+            wire_methods: &[
+                "share_extension",
+                "browser_extension",
+                "sent_link",
+                "telegram_capture",
+            ],
             ceiling: Explicit,
         },
         Expected {
