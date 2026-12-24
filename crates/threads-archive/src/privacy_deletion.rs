@@ -1,5 +1,6 @@
 //! Closed inventory used to prove owner deletion remains complete as storage evolves.
 
+mod guard;
 mod inventory;
 
 use crate::{Database, PersistenceError, library};
@@ -452,6 +453,8 @@ async fn apply_target_rows(
             .map_err(PersistenceError::Query)?;
             if let Some(post_id) = post_id {
                 remove_final_owner_source(transaction, request, post_id).await?;
+            } else {
+                guard::guard_unresolved(transaction, request.operation_id, capture_id).await?;
             }
             sqlx::query(
                 "update threads_archive.social_sources source set first_capture_id = (\
@@ -592,7 +595,8 @@ async fn remove_final_owner_source(
             "insert into threads_archive.local_source_removals \
              (user_ref, social_source_id, post_id, operation_id, reason, removed_at) \
              values ($1, $2, $3, $4, 'user_requested', now()) \
-             on conflict (user_ref, social_source_id) do nothing",
+             on conflict (user_ref, social_source_id) do update set post_id = excluded.post_id, \
+             operation_id = excluded.operation_id, removed_at = excluded.removed_at",
         )
         .bind(request.user_ref)
         .bind(source_id)

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::browser_capture_command::{BrowserCaptureCommand, Intake, RejectedCommand};
 use crate::capture_reporting::{ReportAggregate, ReportError, ReportTarget, append_report};
+use crate::publishing::source_identity;
 
 /// A failure while accepting or refusing a browser-capture command.
 #[derive(Debug, thiserror::Error)]
@@ -34,7 +35,8 @@ impl From<ReportError> for BrowserCaptureInboxError {
 /// transaction, so a redelivery creates neither a second capture nor a second report.
 ///
 /// A Threads command that this build refuses (an unmappable permalink, widened provenance) still
-/// names an operation and an owner, so a terminal `Inaccessible` report commits with its inbox row.
+/// names an operation and an owner, and so does one that Platform issued before the owner removed
+/// the post, so a terminal `Inaccessible` report commits with its inbox row.
 /// Input nobody is waiting on (undecodable, another provider, no owner) gets no report. The bus
 /// delivers neither again.
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +49,11 @@ impl Handler for BrowserCaptureHandler {
         message: &Incoming,
     ) -> Result<Outcome, BoxError> {
         match BrowserCaptureCommand::intake(&message.payload) {
+            Intake::Accepted(command) if removed_since(transaction, &command).await? => {
+                tracing::warn!("reporting a capture command from before a removal as inaccessible");
+                refuse(transaction, &command.answer_to()).await?;
+                Ok(Outcome::Rejected)
+            }
             Intake::Accepted(command) => {
                 accept(transaction, &command).await?;
                 Ok(Outcome::Applied)
@@ -62,6 +69,26 @@ impl Handler for BrowserCaptureHandler {
             }
         }
     }
+}
+
+/// Whether the owner removed the post at or after the time at which Platform issued the command. A
+/// late delivery must not bring the post back.
+async fn removed_since(
+    connection: &mut PgConnection,
+    command: &BrowserCaptureCommand,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (select 1 from threads_archive.local_source_removals \
+                        where user_ref = $1 and social_source_id = $2 and removed_at >= $3)",
+    )
+    .bind(command.user_ref())
+    .bind(source_identity(
+        command.user_ref(),
+        command.canonical_permalink(),
+    ))
+    .bind(command.issued_at())
+    .fetch_one(connection)
+    .await
 }
 
 /// Stores the capture of an accepted command with its original URL, provenance and capture time,

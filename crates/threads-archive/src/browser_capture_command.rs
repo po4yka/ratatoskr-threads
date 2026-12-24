@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, SubsecRound as _, Utc};
 use ratatoskr_event_envelope::{CommandEnvelope, CommandError};
-use ratatoskr_identifiers::{DigestAlgorithm, OperationId};
+use ratatoskr_identifiers::{DigestAlgorithm, OperationId, WireTimestamp};
 use ratatoskr_social_contracts::{
     AcquisitionMethod, SavedAuthority, SocialCaptureProvider, SocialCaptureRequested,
 };
@@ -22,6 +22,7 @@ pub struct BrowserCaptureCommand {
     original_permalink: String,
     canonical_permalink: String,
     captured_at: DateTime<Utc>,
+    issued_at: DateTime<Utc>,
     acquisition: AcquisitionMethod,
     lane: (CaptureMethod, ClientSource),
     saved_authority: SavedAuthority,
@@ -99,6 +100,9 @@ pub enum BrowserCaptureCommandError {
     /// The wire capture timestamp cannot be represented by this service's database clock type.
     #[error("the browser capture command has an invalid capture timestamp")]
     InvalidCapturedAt,
+    /// The time at which Platform issued the command cannot be represented here.
+    #[error("the capture command has an invalid issue timestamp")]
+    InvalidIssuedAt,
     /// The contract carried a digest algorithm this first-version handler cannot use as an idempotency key.
     #[error("the browser capture command has an unsupported idempotency digest")]
     UnsupportedIdempotencyDigest,
@@ -117,6 +121,7 @@ impl BrowserCaptureCommandError {
                 | Self::InvalidSavedAuthority
                 | Self::InvalidPermalink
                 | Self::InvalidCapturedAt
+                | Self::InvalidIssuedAt
                 | Self::UnsupportedIdempotencyDigest
         )
     }
@@ -131,6 +136,13 @@ fn attribute(envelope: &CommandEnvelope) -> Option<RejectedCommand> {
         user_ref,
         operation_id: payload.operation_id,
     })
+}
+
+/// The instant of a wire time at the resolution of `timestamptz`.
+fn instant(wire: WireTimestamp) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(&wire.to_wire())
+        .ok()
+        .map(|instant| instant.with_timezone(&Utc).trunc_subsecs(6))
 }
 
 impl BrowserCaptureCommand {
@@ -169,10 +181,10 @@ impl BrowserCaptureCommand {
         // here so the in-memory instant already matches what a later read of the persisted row
         // will return, rather than letting Postgres silently drop the sub-microsecond remainder
         // of `WireTimestamp`'s nanosecond precision on write.
-        let captured_at = DateTime::parse_from_rfc3339(&payload.captured_at.to_wire())
-            .map_err(|_| BrowserCaptureCommandError::InvalidCapturedAt)?
-            .with_timezone(&Utc)
-            .trunc_subsecs(6);
+        let captured_at =
+            instant(payload.captured_at).ok_or(BrowserCaptureCommandError::InvalidCapturedAt)?;
+        let issued_at =
+            instant(envelope.issued_at).ok_or(BrowserCaptureCommandError::InvalidIssuedAt)?;
         let idempotency_key = match payload.idempotency_key.algorithm {
             DigestAlgorithm::Sha256 => format!("sha256:{}", payload.idempotency_key.hex),
             _ => return Err(BrowserCaptureCommandError::UnsupportedIdempotencyDigest),
@@ -185,6 +197,7 @@ impl BrowserCaptureCommand {
             original_permalink,
             canonical_permalink: canonicalized.permalink().as_str().to_owned(),
             captured_at,
+            issued_at,
             acquisition: payload.acquisition,
             lane,
             saved_authority: payload.saved_authority,
@@ -252,6 +265,23 @@ impl BrowserCaptureCommand {
     #[must_use]
     pub const fn captured_at(&self) -> DateTime<Utc> {
         self.captured_at
+    }
+
+    /// When Platform issued the command. It orders the command against a removal, because
+    /// `captured_at` can be the clock of a browser.
+    #[must_use]
+    pub const fn issued_at(&self) -> DateTime<Utc> {
+        self.issued_at
+    }
+
+    /// Whom to answer when the archive refuses the command.
+    #[must_use]
+    pub const fn answer_to(&self) -> RejectedCommand {
+        RejectedCommand {
+            command_id: self.command_id,
+            user_ref: self.user_ref,
+            operation_id: self.operation_id,
+        }
     }
 
     /// The stored provenance: the capture method and its client source.
