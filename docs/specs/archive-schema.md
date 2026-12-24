@@ -18,8 +18,8 @@ and identities below, whatever the calling code does.
 
 ## Provenance
 
-- Acquisition: `official_api`, `share_extension`, `browser_extension`, `telegram_capture`,
-  `public_resolution`, `data_export`, `legacy_import`.
+- Acquisition: `official_api`, `share_extension`, `browser_extension`, `sent_link`,
+  `telegram_capture`, `public_resolution`, `data_export`, `legacy_import`.
 - Saved authority: `explicit_user_capture`, `export_observation`, `authoritative_platform_state`,
   `legacy_observation`.
 - Named CHECK constraints on captures and posts refuse every other value, `unknown` included. No value means

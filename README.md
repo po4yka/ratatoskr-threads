@@ -66,7 +66,7 @@ The service does not use user passwords, server-side browser cookies, hidden boo
 Every source records how it was acquired and what it proves:
 
 ```text
-acquisition = OfficialApi | ShareExtension | BrowserExtension | TelegramCapture | PublicResolution | DataExport | LegacyImport
+acquisition = OfficialApi | ShareExtension | BrowserExtension | SentLink | TelegramCapture | PublicResolution | DataExport | LegacyImport
 saved_authority = ExplicitUserCapture | AuthoritativePlatformState | ExportObservation | LegacyObservation
 ```
 
@@ -123,7 +123,7 @@ export_reprocessing_items
 Public-resolution rows retain immutable raw
 oEmbed bytes before parser-versioned post revisions and first-class directed relation rows. The
 schema vocabulary is already enforced: acquisition methods (`official_api | share_extension | browser_extension |
-telegram_capture | public_resolution | data_export | legacy_import`) and saved authorities
+sent_link | telegram_capture | public_resolution | data_export | legacy_import`) and saved authorities
 (`explicit_user_capture | export_observation | authoritative_platform_state | legacy_observation`)
 are closed CHECK constraints aligned with the published social-contract grammar, so a capture
 cannot be stored as native Saved-list state. Large export archives, media, raw API/oEmbed
@@ -284,14 +284,14 @@ The library links `knowledge.analysis.completed.v1` to a source, but the service
 
 Handlers are idempotent under at-least-once delivery. Capture, import, and account-sync results retain separate provenance.
 
-### Platform browser-capture consumer
+### Platform capture consumer
 
 Threads requires a NATS endpoint at startup and reads the durable pull consumer
 `threads_browser_capture` on `ratatoskr_commands`, filtered to
 `cmd.threads.capture.requested.v1`. Platform preprovisions that consumer; the
 Threads identity can only open it and cannot create broker topology. It accepts only a canonical
 `SocialCaptureRequested` envelope whose provider is `threads`, acquisition is
-`browser_extension`, and saved authority is `explicit_user_capture`. The
+`browser_extension` or `sent_link`, and saved authority is `explicit_user_capture`. The
 consumer writes its inbox marker, capture record, and a queued
 `platform.operation.reported.v1` outbox fact in one transaction; a duplicate
 command ID has no additional effect.

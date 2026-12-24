@@ -52,12 +52,12 @@ impl Handler for BrowserCaptureHandler {
                 Ok(Outcome::Applied)
             }
             Intake::Rejected { command, reason } => {
-                tracing::warn!(%reason, "reporting a refused Threads browser capture command as inaccessible");
+                tracing::warn!(%reason, "reporting a refused Threads capture command as inaccessible");
                 refuse(transaction, &command).await?;
                 Ok(Outcome::Rejected)
             }
             Intake::Invalid(reason) => {
-                tracing::warn!(%reason, "refusing a browser capture command that nobody is waiting on");
+                tracing::warn!(%reason, "refusing a capture command that nobody is waiting on");
                 Ok(Outcome::Rejected)
             }
         }
@@ -75,13 +75,14 @@ pub async fn accept(
     connection: &mut PgConnection,
     command: &BrowserCaptureCommand,
 ) -> Result<Uuid, BrowserCaptureInboxError> {
+    let (method, client_source) = command.lane();
     let capture_id = sqlx::query_scalar::<_, Uuid>(
         "insert into threads_archive.captures \
          (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
           saved_authority, client_source, status, note, captured_at, operation_id, command_id, \
           next_resolution_at) \
-         values ($1, $2, $3, $4, $5, 'browser_extension', 'explicit_user_capture', \
-                 'browser_extension', 'accepted', null, $6, $7, $8, now()) \
+         values ($1, $2, $3, $4, $5, $9, 'explicit_user_capture', $10, 'accepted', null, $6, $7, $8, \
+                 now()) \
          on conflict (user_ref, idempotency_key) do update set capture_id = threads_archive.captures.capture_id \
          returning capture_id",
     )
@@ -93,6 +94,8 @@ pub async fn accept(
     .bind(command.captured_at())
     .bind(command.operation_id().0)
     .bind(command.command_id())
+    .bind(method.wire_value())
+    .bind(client_source.wire_value())
     .fetch_one(&mut *connection)
     .await?;
     crate::library::insert_captured(connection, capture_id).await?;

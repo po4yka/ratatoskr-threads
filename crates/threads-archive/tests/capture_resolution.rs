@@ -2,10 +2,14 @@
 
 mod common;
 
+use std::io::Write as _;
+use std::path::PathBuf;
+
 use chrono::{DateTime, Duration, Utc};
 use ratatoskr_threads_archive::browser_capture_command::BrowserCaptureCommand;
 use ratatoskr_threads_archive::browser_capture_inbox::accept;
 use ratatoskr_threads_archive::capture_resolution::{CaptureResolver, ResolverPolicy};
+use ratatoskr_threads_archive::data_export::{DataExportStore, ReceiptOutcome};
 use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
 use ratatoskr_threads_archive::public_resolution::{
     ApprovedOembedClient, PublicResolutionStore, RawObjectStore,
@@ -37,6 +41,7 @@ struct Harness {
     database: TestDatabase,
     fake: FakeOembed,
     resolver: CaptureResolver,
+    raw_root: PathBuf,
     capture_id: Uuid,
     owner: Uuid,
 }
@@ -67,23 +72,31 @@ async fn accepted(database: &TestDatabase, command: &BrowserCaptureCommand) -> U
 }
 
 /// A delivered capture waiting to be resolved, with a fake endpoint answering `replies`.
+async fn harness(replies: Vec<FakeReply>) -> Harness {
+    harness_of("browser_extension", replies).await
+}
+
+/// The same for a command with this `acquisition`.
 #[expect(
     clippy::expect_used,
     reason = "test fixture: any failure to set the scenario up is the failure"
 )]
-async fn harness(replies: Vec<FakeReply>) -> Harness {
+async fn harness_of(acquisition: &str, replies: Vec<FakeReply>) -> Harness {
     let database = TestDatabase::create().await.expect("a test database");
     let fake = FakeOembed::start(PERMALINK, replies)
         .await
         .expect("the fake endpoint binds");
-    let command = BrowserCaptureCommand::parse(&threads_command(Uuid::now_v7()))
-        .expect("the Threads command is accepted");
+    let mut envelope = threads_command(Uuid::now_v7());
+    envelope
+        .payload
+        .insert("acquisition".to_owned(), acquisition.into());
+    let command = BrowserCaptureCommand::parse(&envelope).expect("the Threads command is accepted");
     let capture_id = accepted(&database, &command).await;
     let raw_root = std::env::temp_dir().join(format!("ratatoskr-threads-raw-{}", Uuid::now_v7()));
     let resolver = CaptureResolver::new(
         database.database.clone(),
         ApprovedOembedClient::for_loopback_test(&fake.endpoint()).expect("a loopback endpoint"),
-        RawObjectStore::new(raw_root),
+        RawObjectStore::new(&raw_root),
         ResolverPolicy {
             max_attempts: MAX_ATTEMPTS,
             batch_size: 8,
@@ -94,6 +107,7 @@ async fn harness(replies: Vec<FakeReply>) -> Harness {
         database,
         fake,
         resolver,
+        raw_root,
         capture_id,
         owner: command.user_ref(),
     }
@@ -221,6 +235,110 @@ async fn a_public_post_is_preserved_and_reported_exactly_once() {
         1,
         "a reported capture is never refetched"
     );
+    harness.database.cleanup().await.expect("cleanup");
+}
+
+/// Imports a Data Export of `owner` that holds the post at [`PERMALINK`] with `text`.
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture: any failure to set the scenario up is the failure"
+)]
+async fn import(harness: &Harness, text: &str) {
+    let code = PERMALINK.rsplit('/').next().expect("a post code");
+    let manifest = serde_json::json!({
+        "version": "threads-export-v1",
+        "posts": [{"id": code, "permalink": PERMALINK, "text": text}],
+        "relations": [],
+    });
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    archive
+        .start_file(
+            "threads_export.json",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .expect("an entry starts");
+    archive
+        .write_all(manifest.to_string().as_bytes())
+        .expect("an entry writes");
+    let archive = archive.finish().expect("the archive ends").into_inner();
+    let store = DataExportStore::new(
+        &harness.database.database,
+        RawObjectStore::new(&harness.raw_root),
+    );
+    let (ReceiptOutcome::Created(receipt) | ReceiptOutcome::Replayed(receipt)) = store
+        .receive(harness.owner, &archive)
+        .await
+        .expect("the archive is received");
+    store.import(&receipt).await.expect("the archive imports");
+}
+
+/// The oEmbed answer has no text, so it adds a holding to the imported post and takes nothing away.
+#[tokio::test]
+async fn a_sent_link_keeps_the_imported_text_and_ends_its_own_operation() {
+    let harness = harness_of("sent_link", vec![FakeReply::Oembed]).await;
+    let pool = harness.pool();
+    import(&harness, "Imported words").await;
+
+    assert_eq!(run_at(&harness, anchor()).await, (1, 1));
+
+    let stored: Vec<Option<String>> =
+        sqlx::query_scalar("select text_content from threads_archive.posts")
+            .fetch_all(pool)
+            .await
+            .expect("reading the post row");
+    assert_eq!(stored, [Some("Imported words".to_owned())]);
+    let facts: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "select subject, payload -> 'payload' from threads_archive.outbox \
+         where subject like 'evt.social.source.%' order by position",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("reading facts");
+    let [(_, of_import), (subject, of_link)]: [_; 2] = facts
+        .try_into()
+        .expect("one fact of the import and one of the link");
+    assert_eq!(subject, "evt.social.source.updated.v1");
+    assert_eq!(of_link["source"]["acquisition"], "sent_link");
+    assert_eq!(of_link["source"]["text"], "Imported words");
+    assert_eq!(of_link["source"]["completeness"], "complete");
+    for fact in [&of_import, &of_link] {
+        assert_eq!(
+            fact.get("operation_id"),
+            None,
+            "Knowledge ends no operation"
+        );
+    }
+
+    let terminal = terminal_reports(pool).await;
+    assert_eq!(terminal.len(), 1, "exactly one terminal report");
+    assert_eq!(terminal[0]["payload"]["status"], "succeeded");
+    assert_eq!(terminal[0]["payload"]["stage"], "capture_preserved");
+    harness.database.cleanup().await.expect("cleanup");
+}
+
+/// Nobody but this service ends the operation of a link without a text.
+#[tokio::test]
+async fn a_sent_link_without_any_text_gives_a_partial_fact_and_ends_its_operation() {
+    let harness = harness_of("sent_link", vec![FakeReply::Oembed]).await;
+    let pool = harness.pool();
+
+    assert_eq!(run_at(&harness, anchor()).await, (1, 1));
+
+    let fact: serde_json::Value = sqlx::query_scalar(
+        "select payload -> 'payload' from threads_archive.outbox \
+         where subject = 'evt.social.source.captured.v1'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("one captured fact");
+    assert_eq!(fact["source"]["acquisition"], "sent_link");
+    assert_eq!(fact["source"]["completeness"], "partial");
+    assert_eq!(fact["source"].get("text"), None);
+    assert_eq!(fact.get("operation_id"), None);
+    let terminal = terminal_reports(pool).await;
+    assert_eq!(terminal.len(), 1, "exactly one terminal report");
+    assert_eq!(terminal[0]["payload"]["status"], "succeeded");
+    assert_eq!(terminal[0]["payload"]["stage"], "capture_preserved");
     harness.database.cleanup().await.expect("cleanup");
 }
 

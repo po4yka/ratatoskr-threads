@@ -1,4 +1,5 @@
-//! Platform-routed explicit browser-capture commands.
+//! Platform-routed explicit capture commands: from the browser extension, or a link that the user
+//! sent.
 
 use chrono::{DateTime, SubsecRound as _, Utc};
 use ratatoskr_event_envelope::{CommandEnvelope, CommandError};
@@ -8,6 +9,7 @@ use ratatoskr_social_contracts::{
 };
 use uuid::Uuid;
 
+use crate::capture::{CaptureMethod, ClientSource};
 use crate::permalink::CanonicalizedUrl;
 
 /// A validated command owned by this provider.
@@ -21,6 +23,7 @@ pub struct BrowserCaptureCommand {
     canonical_permalink: String,
     captured_at: DateTime<Utc>,
     acquisition: AcquisitionMethod,
+    lane: (CaptureMethod, ClientSource),
     saved_authority: SavedAuthority,
 }
 
@@ -81,7 +84,7 @@ pub enum BrowserCaptureCommandError {
     /// The command names a different provider owner.
     #[error("the browser capture command is owned by a different provider")]
     WrongProvider,
-    /// The social command widened its closed browser acquisition semantics.
+    /// The social command names an acquisition other than the two of this command.
     #[error("the browser capture command has invalid acquisition provenance")]
     InvalidAcquisition,
     /// The social command widened its closed explicit-capture authority.
@@ -143,9 +146,14 @@ impl BrowserCaptureCommand {
         if payload.provider != SocialCaptureProvider::Threads {
             return Err(BrowserCaptureCommandError::WrongProvider);
         }
-        if payload.acquisition != AcquisitionMethod::BrowserExtension {
-            return Err(BrowserCaptureCommandError::InvalidAcquisition);
-        }
+        let lane = match payload.acquisition {
+            AcquisitionMethod::BrowserExtension => (
+                CaptureMethod::BrowserExtension,
+                ClientSource::BrowserExtension,
+            ),
+            AcquisitionMethod::SentLink => (CaptureMethod::SentLink, ClientSource::SentLink),
+            _ => return Err(BrowserCaptureCommandError::InvalidAcquisition),
+        };
         if payload.saved_authority != SavedAuthority::ExplicitUserCapture {
             return Err(BrowserCaptureCommandError::InvalidSavedAuthority);
         }
@@ -178,6 +186,7 @@ impl BrowserCaptureCommand {
             canonical_permalink: canonicalized.permalink().as_str().to_owned(),
             captured_at,
             acquisition: payload.acquisition,
+            lane,
             saved_authority: payload.saved_authority,
         })
     }
@@ -243,6 +252,12 @@ impl BrowserCaptureCommand {
     #[must_use]
     pub const fn captured_at(&self) -> DateTime<Utc> {
         self.captured_at
+    }
+
+    /// The stored provenance: the capture method and its client source.
+    #[must_use]
+    pub const fn lane(&self) -> (CaptureMethod, ClientSource) {
+        self.lane
     }
 
     /// The closed acquisition value.

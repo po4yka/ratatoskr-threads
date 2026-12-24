@@ -19,15 +19,25 @@ use ratatoskr_threads_archive::browser_capture_inbox::{BrowserCaptureHandler, ac
 use ratatoskr_threads_archive::nats;
 use ratatoskr_threads_archive::test_support::TestDatabase;
 
+const PERMALINK: &str = "https://www.threads.net/@author/post/AbCd1";
+
 fn browser_command(provider: SocialCaptureProvider) -> CommandEnvelope {
-    browser_command_for(provider, "https://www.threads.net/@author/post/AbCd1")
+    browser_command_for(provider, PERMALINK)
+}
+
+fn browser_command_for(provider: SocialCaptureProvider, permalink: &str) -> CommandEnvelope {
+    command_by(AcquisitionMethod::BrowserExtension, provider, permalink)
 }
 
 #[expect(
     clippy::expect_used,
     reason = "fixture helper: every constructed fragment is static and contract-valid"
 )]
-fn browser_command_for(provider: SocialCaptureProvider, permalink: &str) -> CommandEnvelope {
+fn command_by(
+    acquisition: AcquisitionMethod,
+    provider: SocialCaptureProvider,
+    permalink: &str,
+) -> CommandEnvelope {
     let idempotency_key = ContentDigest {
         algorithm: DigestAlgorithm::Sha256,
         hex: DigestHex::parse(&"a".repeat(64)).expect("a SHA-256 digest"),
@@ -38,7 +48,7 @@ fn browser_command_for(provider: SocialCaptureProvider, permalink: &str) -> Comm
         original_permalink: PostPermalink::parse(permalink).expect("a permalink"),
         captured_at: WireTimestamp::now(), // wall-clock: opaque fixture value, only round-tripped and never compared to a calendar value
         provider,
-        acquisition: AcquisitionMethod::BrowserExtension,
+        acquisition,
         saved_authority: SavedAuthority::ExplicitUserCapture,
         extensions: Extensions::new(),
     };
@@ -84,6 +94,56 @@ fn threads_consumer_accepts_only_threads_browser_capture_with_closed_provenance(
         wrong_provider.is_err(),
         "an Instagram command must not reach Threads"
     );
+}
+
+#[test]
+fn no_other_acquisition_than_the_two_of_the_command_is_accepted() {
+    use AcquisitionMethod::{
+        DataExport, LegacyImport, OfficialApi, PublicResolution, ShareExtension,
+    };
+    for method in [
+        DataExport,
+        LegacyImport,
+        OfficialApi,
+        PublicResolution,
+        ShareExtension,
+    ] {
+        let command = command_by(method, SocialCaptureProvider::Threads, PERMALINK);
+        assert!(
+            BrowserCaptureCommand::parse(&command).is_err(),
+            "{method:?} does not belong in this command"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sent_link_is_stored_with_its_own_method_and_the_time_of_the_command() {
+    let database = TestDatabase::create().await.expect("a test database");
+    let envelope = command_by(
+        AcquisitionMethod::SentLink,
+        SocialCaptureProvider::Threads,
+        PERMALINK,
+    );
+    let command = BrowserCaptureCommand::parse(&envelope).expect("a sent link is accepted");
+    assert_eq!(command.acquisition(), AcquisitionMethod::SentLink);
+
+    let capture_id = accepted(&database, &command).await;
+
+    let stored: (String, String, String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "select acquisition_method, client_source, saved_authority, captured_at \
+         from threads_archive.captures where capture_id = $1",
+    )
+    .bind(capture_id)
+    .fetch_one(database.database.pool())
+    .await
+    .expect("the capture is stored");
+    assert_eq!(
+        (stored.0.as_str(), stored.1.as_str(), stored.2.as_str()),
+        ("sent_link", "sent_link", "explicit_user_capture")
+    );
+    assert_eq!(stored.3, command.captured_at());
+
+    database.cleanup().await.expect("cleanup");
 }
 
 /// Stores the capture of `command` as the consumer does, and returns it.

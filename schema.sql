@@ -180,8 +180,8 @@ create table threads_archive.posts (
         check (post_kind in ('post', 'reply', 'repost', 'quote')),
     constraint posts_acquisition_method_check
         check (acquisition_method in
-            ('official_api', 'share_extension', 'browser_extension', 'telegram_capture',
-             'public_resolution', 'data_export', 'legacy_import')),
+            ('official_api', 'share_extension', 'browser_extension', 'sent_link',
+             'telegram_capture', 'public_resolution', 'data_export', 'legacy_import')),
     constraint posts_saved_authority_check
         check (saved_authority in
             ('explicit_user_capture', 'export_observation', 'authoritative_platform_state',
@@ -335,15 +335,16 @@ create table threads_archive.captures (
     constraint captures_user_ref_idempotency_key_key unique (user_ref, idempotency_key),
     constraint captures_acquisition_method_check
         check (acquisition_method in
-            ('official_api', 'share_extension', 'browser_extension', 'telegram_capture',
-             'public_resolution', 'data_export', 'legacy_import')),
+            ('official_api', 'share_extension', 'browser_extension', 'sent_link',
+             'telegram_capture', 'public_resolution', 'data_export', 'legacy_import')),
     constraint captures_saved_authority_check
         check (saved_authority in
             ('explicit_user_capture', 'export_observation', 'authoritative_platform_state',
              'legacy_observation')),
     constraint captures_client_source_check
         check (client_source in
-            ('ios_share_extension', 'android_share_target', 'browser_extension', 'telegram')),
+            ('ios_share_extension', 'android_share_target', 'browser_extension', 'sent_link',
+             'telegram')),
     constraint captures_status_check
         check (status in ('accepted', 'resolved', 'unavailable', 'failed'))
 );
@@ -353,7 +354,7 @@ comment on table threads_archive.captures is
     'original_url preserves the submitted URL text byte-for-byte beside the canonical permalink.';
 
 comment on column threads_archive.captures.operation_id is
-    'The Platform operation a browser capture command started; null for captures that no '
+    'The Platform operation a capture command started; null for captures that no '
     'Platform operation waits for. Exactly one terminal report is queued per operation.';
 comment on column threads_archive.captures.command_id is
     'The Platform command that started operation_id, the causation of every report.';

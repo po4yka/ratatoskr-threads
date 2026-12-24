@@ -109,6 +109,7 @@ acquisition:
   OfficialApi
   ShareExtension
   BrowserExtension
+  SentLink
   TelegramCapture
   PublicResolution
   DataExport

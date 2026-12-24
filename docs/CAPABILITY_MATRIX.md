@@ -19,7 +19,7 @@ unavailable until its implementation item flips it with a reviewed test change.
 
 | Mode | Status | Wire acquisition methods | Authority ceiling |
 |---|---|---|---|
-| `ExplicitCapture` | Supported | `share_extension`, `browser_extension`, `telegram_capture` | `explicit_user_capture` |
+| `ExplicitCapture` | Supported | `share_extension`, `browser_extension`, `sent_link`, `telegram_capture` | `explicit_user_capture` |
 | `PublicResolution` | Supported | `public_resolution` | `explicit_user_capture` |
 | `OwnAccountSync` | Supported | `official_api` | `authoritative_platform_state` |
 | `DataExport` | Supported | `data_export` | `export_observation` |
@@ -73,7 +73,7 @@ Published social contracts are consumed directly from the exact revision that `C
 
 | Contract concept | Local counterpart | Verdict |
 |---|---|---|
-| `AcquisitionMethod` (6 closed variants) | one wire method per variant, owned by exactly one `AcquisitionMode`; plus `telegram_capture` | aligned + documented extension |
+| `AcquisitionMethod` (7 closed variants) | one wire method per variant, owned by exactly one `AcquisitionMode`; plus `telegram_capture` | aligned + documented extension |
 | `SavedAuthority` (4 closed variants) | `SavedAuthority` mirror; reachable set equals the vocabulary via mode ceilings; schema CHECKs accept exactly these four | aligned, exhaustive |
 | `SocialRelationKind` (open token grammar) | `RelationKind` validated token; `post_relations.relation_kind` CHECK widened to the same regex | aligned by widening the schema in place |
 | `SocialRelation` (kind + target external id) | `PostRelation` (explicit referencing side + kind + target) | aligned; direction made explicit data |

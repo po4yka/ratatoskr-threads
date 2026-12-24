@@ -13,8 +13,13 @@ records when the post is not available.
 |---|---|
 | `share_extension` | `ios_share_extension` or `android_share_target` |
 | `browser_extension` | `browser_extension` |
+| `sent_link` | `sent_link` |
 | `telegram_capture` | `telegram` |
 
+- Platform sends a capture command with one of two methods: `browser_extension` for the browser extension, and
+  `sent_link` for a link that the user sent. For a sent link the capture time is the clock of Platform when it
+  accepted the link. The command does not say through which channel the link came, so nothing here does.
+- A command with another method is refused. See [capture resolution](capture-resolution.md#intake).
 - A capture keeps the submitted URL text byte for byte, next to the
   [canonical permalink](permalink-canonicalization.md).
 - The capture time is set once, at acceptance. A command that Platform routes carries its own capture
