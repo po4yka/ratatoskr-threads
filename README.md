@@ -1,6 +1,6 @@
 # Ratatoskr Threads
 
-`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. The product offers two things: capture of a public post by its link, resolved through public oEmbed, and import of a Threads Data Export. A capture keeps the link, the author in it, the time and the availability of the post, and no text, because oEmbed supplies none that may be analysed. The code also holds a connection to an official account and a sync of its own posts and replies. The product does not offer them, and nothing in the service starts them.
+`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. The product offers one thing today: capture of a public post by its link, resolved through public oEmbed. A capture keeps the link, the author in it, the time and the availability of the post, and no text, because oEmbed supplies none that may be analysed. The import of a Threads Data Export is library code: a user cannot start it, and its entry point waits for a decision of the owner. The code also holds a connection to an official account and a sync of its own posts and replies. The product does not offer them, and nothing in the service starts them.
 
 > **Status:** implementation plan items 1 through 9 are complete. Item 9 adds explicit media byte-retention decisions, complete owner-deletion enumeration and downstream removal facts, finite public re-resolution guards, and parser-version reprocessing with read-only dry-run fidelity. Not every capability runs in the service yet; see Project status.
 
@@ -51,7 +51,7 @@ Desktop capture follows the same semantics through `ratatoskr-browser-extension`
 - canonical URL and short-link resolution;
 - public oEmbed normalization;
 - user notes and capture provenance;
-- versioned Threads Data Export imports;
+- versioned Threads Data Export imports, as library code without an entry point;
 - media and attachment references;
 - upstream availability observations;
 - normalized social-source events;
@@ -384,6 +384,6 @@ consumer and the capture resolver, and serves the read routes on the product lis
 command `reprocess-export` runs parser
 reprocessing. OAuth, own-account synchronization, Data Export receipt and import, media retention,
 privacy deletion, re-resolution and Knowledge completion linkage are tested library capabilities
-that nothing in the service starts yet. The product offers the Data Export import, so its receipt and
-import still need an entry point in the service. It does not offer OAuth and own-account
-synchronization. Provider writes (item 10) remain planned.
+that nothing in the service starts yet. The entry point of the Data Export import waits for a
+decision of the owner, so `/v1/threads/data-exports` answers an empty list until then. The product does
+not offer OAuth and own-account synchronization. Provider writes (item 10) remain planned.

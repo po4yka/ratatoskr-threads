@@ -13,8 +13,9 @@ table with the reasons is in [`CAPABILITY_MATRIX.md`](../CAPABILITY_MATRIX.md).
 | `DataExport` | `Supported` | `data_export` | `export_observation` |
 | `LegacyImport` | `Planned` | `legacy_import` | `legacy_observation` |
 
-- `Supported` speaks of the code. The product offers `ExplicitCapture`, `PublicResolution` and `DataExport`, and
-  does not offer `OwnAccountSync`.
+- `Supported` speaks of the code. The product offers `ExplicitCapture` and `PublicResolution`. A user cannot
+  start `DataExport`, whose entry point waits for a decision of the owner, and the product does not offer
+  `OwnAccountSync`.
 - These five modes are the complete set. A lookup answers for each one with `Supported`, `Planned` or
   `NotSupported`.
 - A mode stays `Planned` until its lane exists, and a reviewed test changes with the status.

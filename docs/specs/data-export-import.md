@@ -1,7 +1,8 @@
 # Data Export import
 
 How Ratatoskr takes in a Threads Data Export that its owner supplies, and what the import may claim. The
-library implements this; the service has no route for it yet.
+library implements this. A user cannot start it: the service has no route or command for it, and its entry
+point waits for a decision of the owner.
 
 ## Receipt
 

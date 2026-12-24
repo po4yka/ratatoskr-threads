@@ -140,7 +140,7 @@ It does not prove:
 
 ## 6. Official account lane
 
-The product does not offer this lane. Capture by link and Data Export import are what it offers. This section describes the code, which nothing in the service starts.
+The product does not offer this lane. Capture by link is what it offers. The entry point of the Data Export import waits for a decision of the owner. This section describes the code, which nothing in the service starts.
 
 ### 6.1. Capability model
 

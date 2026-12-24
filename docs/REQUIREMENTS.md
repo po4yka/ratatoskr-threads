@@ -8,7 +8,7 @@
 4. Resolve public permalinks through supported mechanisms with provenance.
 5. Import user-provided Data Exports safely and support optional separately consented publishing.
 
-Goals 1 and 2 exist in code. The product does not offer them. It offers goals 3 to 5 without publishing.
+Goals 1 and 2 exist in code. The product does not offer them. It offers goals 3 and 4. The import of goal 5 exists in code, and its entry point waits for a decision of the owner; publishing does not exist.
 
 ## Non-goals
 
