@@ -734,7 +734,7 @@ comment on table threads_archive.deletion_effects is
 create table threads_archive.local_source_removals (
     user_ref         uuid        not null,
     social_source_id uuid        not null,
-    post_id          uuid        not null,
+    post_id          uuid,
     operation_id     uuid        not null,
     reason           text        not null,
     removed_at       timestamptz not null,
@@ -746,7 +746,9 @@ create table threads_archive.local_source_removals (
 );
 
 comment on table threads_archive.local_source_removals is
-    'Content-free local-library removal guard; distinct from provider availability tombstones.';
+    'Content-free local-library removal guard; distinct from provider availability tombstones. '
+    'removed_at is the last removal, and a capture command that Platform issued before it is refused. '
+    'post_id is null when the capture was never resolved.';
 
 create table threads_archive.blob_deletion_tasks (
     task_id            uuid        primary key,

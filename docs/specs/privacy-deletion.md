@@ -30,6 +30,14 @@ about it. The library implements this; the service has no route or command for i
   another owner's source needs them.
 - When the owner has no other capture, official connection or Data Export for the source, the source, its revisions and its
   Knowledge links go, and one [`social.source.removed.v1`](social-source-publishing.md#local-removal) commits.
+- When the last capture of a post goes and nothing else holds it, the time of the deletion stays under the
+  source identity, also for a capture that was never resolved. A capture command that Platform issued at or
+  before that time is refused when it arrives later. The `issued_at` of its envelope decides, never
+  `captured_at`, which can be the clock of a browser. A later command captures the post again.
+- A late command for a post that another capture or a Data Export of the owner still holds is accepted,
+  because the deletion erased no post.
+- Planned: serialize a deletion with the intake. A command that is stored in the same moment as the deletion
+  can still keep its capture.
 - A deletion never claims a native unsave or an upstream deletion.
 - The post leaves [the list of the owner](read-routes.md) with the last capture, unless a Data Export named it.
 - No operation deletes a Data Export yet, so a post that an export named stays in the archive.
