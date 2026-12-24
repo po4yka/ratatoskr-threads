@@ -2,7 +2,7 @@
 
 mod inventory;
 
-use crate::{Database, PersistenceError};
+use crate::{Database, PersistenceError, library};
 use uuid::Uuid;
 
 pub use inventory::{
@@ -270,39 +270,15 @@ async fn build_plan(
         .collect::<Vec<_>>();
     match request.target {
         DeletionTarget::Capture(capture_id) => {
-            set_count(&mut effects, OwnedDataClass::Captures, 1);
-            let (post_id, resolutions, reresolution_items, tombstones): (
-                Option<Uuid>,
-                i64,
-                i64,
-                i64,
-            ) = sqlx::query_as(
-                "select \
-                   (select post_id from threads_archive.captures where capture_id = $1), \
-                   (select count(*) from threads_archive.capture_resolutions where capture_id = $1), \
-                   (select count(*) from threads_archive.reresolution_items where capture_id = $1), \
-                   (select count(*) from threads_archive.tombstones where capture_id = $1)",
-            )
-            .bind(capture_id)
-            .fetch_one(&mut **transaction)
-            .await
-            .map_err(PersistenceError::Query)?;
-            set_count(
-                &mut effects,
-                OwnedDataClass::CaptureResolutions,
-                resolutions,
-            );
-            set_count(
-                &mut effects,
-                OwnedDataClass::ReresolutionItems,
-                reresolution_items,
-            );
-            set_count(&mut effects, OwnedDataClass::Tombstones, tombstones);
+            let post_id = plan_capture(transaction, &mut effects, capture_id).await?;
             if let Some(post_id) = post_id {
-                let (other_captures, posts, revisions, raw_objects, media, relations, sources, source_revisions, analysis_links): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+                let (other_holdings, posts, revisions, raw_objects, media, relations, sources, source_revisions, analysis_links): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
                     "select \
                        (select count(*) from threads_archive.captures \
-                        where user_ref = $2 and post_id = $3 and capture_id <> $1), \
+                        where user_ref = $2 and post_id = $3 and capture_id <> $1) \
+                       + (select count(*) from threads_archive.library_posts \
+                        join threads_archive.posts using (provider_post_id) \
+                        where user_ref = $2 and post_id = $3 and data_export_id is not null), \
                        (select count(*) from threads_archive.posts where post_id = $3), \
                        (select count(*) from threads_archive.post_revisions where post_id = $3), \
                        (select count(distinct raw.raw_object_id) from threads_archive.raw_objects raw \
@@ -328,7 +304,7 @@ async fn build_plan(
                 .fetch_one(&mut **transaction)
                 .await
                 .map_err(PersistenceError::Query)?;
-                if other_captures > 0 {
+                if other_holdings > 0 {
                     for (class, count) in [
                         (OwnedDataClass::Posts, posts),
                         (OwnedDataClass::PostRevisions, revisions),
@@ -354,6 +330,43 @@ async fn build_plan(
         operation_id: request.operation_id,
         effects,
     })
+}
+
+/// Counts what belongs to the capture alone, and returns its post.
+async fn plan_capture(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    effects: &mut [DeletionEffectCount],
+    capture_id: Uuid,
+) -> Result<Option<Uuid>, PrivacyDeletionError> {
+    set_count(effects, OwnedDataClass::Captures, 1);
+    let (post_id, resolutions, reresolution_items, tombstones): (Option<Uuid>, i64, i64, i64) =
+        sqlx::query_as(
+            "select \
+           (select post_id from threads_archive.captures where capture_id = $1), \
+           (select count(*) from threads_archive.capture_resolutions where capture_id = $1), \
+           (select count(*) from threads_archive.reresolution_items where capture_id = $1), \
+           (select count(*) from threads_archive.tombstones where capture_id = $1)",
+        )
+        .bind(capture_id)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(PersistenceError::Query)?;
+    set_count(effects, OwnedDataClass::CaptureResolutions, resolutions);
+    set_count(
+        effects,
+        OwnedDataClass::ReresolutionItems,
+        reresolution_items,
+    );
+    set_count(effects, OwnedDataClass::Tombstones, tombstones);
+    if let Some(kept) = library::holding_of_capture(transaction, capture_id).await? {
+        let action = if kept {
+            DeletionAction::RetainShared
+        } else {
+            DeletionAction::Delete
+        };
+        set_effect(effects, OwnedDataClass::LibraryPosts, action, 1);
+    }
+    Ok(post_id)
 }
 
 async fn plan_connection(
@@ -477,6 +490,7 @@ async fn apply_target_rows(
                 .execute(&mut **transaction)
                 .await
                 .map_err(PersistenceError::Query)?;
+            library::remove_captured(transaction, capture_id).await?;
             sqlx::query("delete from threads_archive.captures where capture_id = $1")
                 .bind(capture_id)
                 .execute(&mut **transaction)
@@ -528,30 +542,18 @@ async fn remove_final_owner_source(
     request: DeletionRequest,
     post_id: Uuid,
 ) -> Result<(), PrivacyDeletionError> {
-    let excluded_account = match request.target {
-        DeletionTarget::Connection(id) => Some(id),
-        DeletionTarget::Capture(_) => None,
+    let (capture_id, account_id) = match request.target {
+        DeletionTarget::Capture(id) => (Some(id), None),
+        DeletionTarget::Connection(id) => (None, Some(id)),
     };
-    let (other_captures, official_holding): (i64, i64) = sqlx::query_as(
-        "select \
-           (select count(*) from threads_archive.captures \
-            where user_ref = $1 and post_id = $2 and capture_id <> $3), \
-           (select count(*) from threads_archive.posts post \
-            join threads_archive.accounts account on account.account_id = post.account_id \
-            where post.post_id = $2 and account.user_ref = $1 \
-              and ($4::uuid is null or account.account_id <> $4))",
-    )
-    .bind(request.user_ref)
-    .bind(post_id)
-    .bind(match request.target {
-        DeletionTarget::Capture(id) => id,
-        DeletionTarget::Connection(_) => Uuid::nil(),
-    })
-    .bind(excluded_account)
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(PersistenceError::Query)?;
-    if other_captures > 0 || official_holding > 0 {
+    let held = library::held_elsewhere(
+        transaction,
+        request.user_ref,
+        post_id,
+        capture_id,
+        account_id,
+    );
+    if held.await? {
         return Ok(());
     }
     let source_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -771,6 +773,8 @@ pub enum OwnedDataClass {
     ExportRuns,
     /// `threads_archive.inbox_events`.
     InboxEvents,
+    /// `threads_archive.library_posts`.
+    LibraryPosts,
     /// `threads_archive.local_source_removals`.
     LocalSourceRemovals,
     /// `threads_archive.media`.

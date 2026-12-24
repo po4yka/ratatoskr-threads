@@ -36,6 +36,9 @@ library implements this; the service has no route for it yet.
 - Each post gets `data_export` acquisition and `export_observation` authority.
 - Planned: a post that a capture or the official API already stored keeps its provenance. Today the import
   replaces its text, acquisition method and authority, and publishes an update with the export provenance.
+- An imported post joins [the posts of its owner](read-routes.md). A post that is already there keeps its
+  place. A text of the newer export replaces the older one, an empty text counts as absent, and nothing that
+  the newer export leaves out is removed.
 - Unknown ZIP sections stay linked to the raw archive, and the run finishes with a warning.
 
 ## Reconciliation

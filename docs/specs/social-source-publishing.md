@@ -17,6 +17,10 @@ result links back to the exact version that Knowledge analysed.
 - A post without a text gives a snapshot without `text`. Its completeness is `partial`, with the warning
   `social.source.text_not_available`. This is every post that only public resolution describes, so a consumer
   gets a saved link and nothing to analyse. A snapshot with a text is `complete`.
+- The archive shares its post records between owners. The text and the relations of a fact come from the
+  captures and Data Exports of its owner, or from the official API for a post of the owner's own account. An
+  export archive is evidence only for the owner who supplied it. What another owner imported or connected
+  never reaches the fact.
 - The provenance follows the holding, and no fact claims native Saved-list membership. One gap exists: see
   [`data-export-import`](data-export-import.md#parsing) for a post that already has another holding.
 
@@ -45,11 +49,10 @@ provider observation, because that event means a removal from the local library.
   It holds no removed content and claims neither a provider deletion nor a native unsave. It tells Knowledge
   to delete or tombstone the derived analyses, embeddings and index entries
   (`docs/specs/social-analysis-intake.md` of `ratatoskr-workspace`).
-- While another capture or an official connection of the owner still holds the source, no removal is sent.
+- While another capture, an official connection or a Data Export of the owner still holds the source, no removal is sent.
 - After a removal, a late Knowledge completion or a queued re-resolution never brings the source or a link
   back. Only a new explicit, authorized acquisition creates a live source.
-- Planned: expiry under a retention policy sends the same fact with the reason `retention_policy`. A holding
-  from a Data Export does not suppress a removal yet.
+- Planned: expiry under a retention policy sends the same fact with the reason `retention_policy`.
 
 ## Knowledge completion
 

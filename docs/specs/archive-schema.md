@@ -7,7 +7,7 @@ and identities below, whatever the calling code does.
 
 - `schema.sql` is the only definition. An empty database gets exactly the tables in that file, all inside
   `threads_archive`: accounts and credentials, posts and relations, media, captures and resolutions, export
-  runs and records, raw objects, tombstones, the outbox and inbox, and the lifecycle tables for deletion,
+  runs and records, raw objects, tombstones, the posts that each owner collected, the outbox and inbox, and the lifecycle tables for deletion,
   blob work, re-resolution and reprocessing.
 - The service applies it at startup in one transaction under an advisory lock. A second application changes
   nothing, two concurrent ones both succeed with the file applied once, and a failure leaves no object.
@@ -33,6 +33,14 @@ and identities below, whatever the calling code does.
   local target post, so an unresolved target needs no placeholder post.
 - The relation kind has 1 to 32 characters: lowercase letters, digits and underscores, starting with a
   letter. `mention` is accepted. An uppercase letter, an empty string and a 33-character token are refused.
+
+## Collected posts
+
+- `library_posts` holds each captured or imported post of an owner once, by provider identity, under its
+  `social_source_id`. The capture or the import writes it in its own transaction.
+- `collected_at` and `source_id` order the list and never change after the insert.
+- The export text and the relations of the row are the evidence of that owner alone. `posts` is shared
+  between owners.
 
 ## Export runs
 

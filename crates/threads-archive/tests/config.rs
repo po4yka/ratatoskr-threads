@@ -35,19 +35,21 @@ fn unknown_prefixed_key_is_refused_without_echoing_value() {
 fn multiple_violations_reported_together_value_free() {
     let error = Config::from_environment([
         ("RATATOSKR__ADMIN__LISTEN_ADDRESS", "10.0.0.1:9084"),
+        ("RATATOSKR__API__LISTEN_ADDRESS", "10.0.0.1:8101"),
         ("RATATOSKR__LIMITS__DATABASE_CONNECTIONS", "0"),
         ("RATATOSKR__BUS__URL", "nats://127.0.0.1:4222"),
         (REQUIRED_RESOLVER_ROOT, RESOLVER_ROOT),
     ])
-    .expect_err("two independent violations must both be refused");
+    .expect_err("three independent violations must all be refused");
 
     assert_eq!(
         error.violations.len(),
-        2,
-        "both violations must be reported together: {error}"
+        3,
+        "all violations must be reported together: {error}"
     );
     let rendered = error.to_string();
     assert!(rendered.contains("RATATOSKR__ADMIN__LISTEN_ADDRESS"));
+    assert!(rendered.contains("RATATOSKR__API__LISTEN_ADDRESS"));
     assert!(rendered.contains("loopback"));
     assert!(rendered.contains("RATATOSKR__LIMITS__DATABASE_CONNECTIONS"));
     assert!(rendered.contains("must be a positive integer"));
@@ -73,6 +75,7 @@ fn recognized_override_changes_exactly_its_own_field() {
 
     assert_eq!(config.limits.database_connections, 3);
     assert_eq!(config.limits.shutdown_timeout_ms, 10_000);
+    assert_eq!(config.api.listen_address.to_string(), "127.0.0.1:8101");
     let url = config
         .storage
         .database_url

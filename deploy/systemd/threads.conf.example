@@ -3,6 +3,9 @@
 # The operator plane (/health/live, /health/ready, /metrics, /version). It binds loopback only and the service refuses any other address. The port is the allocation in the workspace docs/DEPLOYMENT_TARGET.md.
 RATATOSKR__ADMIN__LISTEN_ADDRESS=127.0.0.1:9084
 
+# The read routes under /v1/threads. Platform's Edge proxies that prefix to this address and names the user in a header that this listener trusts, so it binds loopback only and the service refuses any other address.
+RATATOSKR__API__LISTEN_ADDRESS=127.0.0.1:8101
+
 # The archive database. Ratatoskr runs one PostgreSQL database, `ratatoskr`, and every service connects to it as its own role. A PostgreSQL administrator creates the role first by running `deploy/postgres/role.sql` of this repository (after Platform's `01-database-and-roles.sql`), then sets its password with `\password ratatoskr_threads`. Replace CHANGE-ME with that password; the `threads_archive` schema is applied by the service itself.
 RATATOSKR__STORAGE__DATABASE_URL=postgres://ratatoskr_threads:CHANGE-ME@127.0.0.1:5432/ratatoskr
 

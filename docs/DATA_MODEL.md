@@ -8,6 +8,7 @@
 - `captures`, acquisition, saved authority, captured time, notes/collection references.
 - resolution attempts and upstream states.
 - `export_runs` and `export_records`: schema/parser version, archive hash/blob, import runs, warnings, unknown records.
+- `library_posts`: each captured or imported post of an owner once, with the evidence of that owner; the read routes list it.
 - `credential_audit`, outbox/inbox. Publishing audits arrive with provider writes.
 
 ## Constraints

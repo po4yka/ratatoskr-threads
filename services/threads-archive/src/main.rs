@@ -5,7 +5,7 @@
 //!
 //! Sequence, in this order and no other: load configuration, install
 //! telemetry, refuse to start without a database, connect, apply the schema,
-//! bind the operator listener, mark readiness — then serve until SIGTERM or
+//! bind the operator and the product listener, mark readiness — then serve until SIGTERM or
 //! SIGINT and drain within the configured bound.
 //!
 //! Exit codes: `0` clean run; `1` runtime startup failure; `78`
@@ -407,16 +407,8 @@ async fn tokio_main() -> Result<(), ExitCode> {
     let mut resolver = spawn_capture_resolver(&config.public_resolution, database.clone()).await?;
 
     let runtime = Arc::new(RuntimeState::new());
-    let listener = tokio::net::TcpListener::bind(config.admin.listen_address)
-        .await
-        .map_err(|error| {
-            tracing::error!(
-                bind = %config.admin.listen_address,
-                %error,
-                "the operator listener could not bind"
-            );
-            ExitCode::FAILURE
-        })?;
+    let listener = bind(config.admin.listen_address, "operator").await?;
+    let product_listener = bind(config.api.listen_address, "product").await?;
 
     // The first probe happens before readiness flips, so the process never
     // reports itself ready over an unverified dependency.
@@ -425,11 +417,16 @@ async fn tokio_main() -> Result<(), ExitCode> {
     runtime.set_deletion_acks_ready(true);
     runtime.set_resolver_ready(true);
     runtime.mark_startup_complete();
-    tracing::info!(admin = %config.admin.listen_address, "startup complete");
+    tracing::info!(
+        admin = %config.admin.listen_address,
+        api = %config.api.listen_address,
+        "startup complete"
+    );
 
     let metrics_handle = guard.metrics_handle();
-    let serve_result = serve_admin(
+    let serve_result = serve(
         listener,
+        product_listener,
         Arc::clone(&runtime),
         database,
         move || metrics_handle.render(),
@@ -551,25 +548,47 @@ async fn spawn_capture_resolver(
     ))
 }
 
-/// Serves the operator plane until a shutdown signal, a server failure, or a background worker
+async fn bind(
+    address: std::net::SocketAddr,
+    plane: &'static str,
+) -> Result<tokio::net::TcpListener, ExitCode> {
+    tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| {
+            tracing::error!(bind = %address, %plane, %error, "a listener could not bind");
+            ExitCode::FAILURE
+        })
+}
+
+/// Serves the operator plane and the read routes until a shutdown signal, a server failure, or a background worker
 /// returning early; the last of these is an error.
-async fn serve_admin(
+async fn serve(
     listener: tokio::net::TcpListener,
+    product_listener: tokio::net::TcpListener,
     runtime: Arc<RuntimeState>,
     database: Database,
     render_metrics: impl Fn() -> String + Send + Sync + 'static,
     shutdown_timeout: Duration,
     worker_exit: impl Future<Output = WorkerKind>,
 ) -> Result<(), String> {
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let server = axum::serve(
-        listener,
-        ratatoskr_threads_archive_service::admin_router(runtime.clone(), render_metrics),
-    )
-    .with_graceful_shutdown(async move {
-        let _ignored = shutdown_rx.await;
-    })
-    .into_future();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let serve_one = |listener, router| {
+        let mut shutdown = shutdown_rx.clone();
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ignored = shutdown.wait_for(|requested| *requested).await;
+            })
+            .into_future()
+    };
+    let admin = ratatoskr_threads_archive_service::admin_router(runtime.clone(), render_metrics);
+    let product = ratatoskr_threads_archive_service::product_router(database.clone());
+    let server = async {
+        tokio::try_join!(
+            serve_one(listener, admin),
+            serve_one(product_listener, product)
+        )
+        .map(|_stopped| ())
+    };
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => {
@@ -581,10 +600,10 @@ async fn serve_admin(
             // Readiness fails immediately; the listener stays open through
             // the drain window so in-flight requests finish.
             runtime.begin_draining();
-            let _ignored = shutdown_tx.send(());
+            let _ignored = shutdown_tx.send(true);
             if tokio::time::timeout(shutdown_timeout, &mut server).await.is_err() {
                 database.close().await;
-                return Err("the operator server did not stop within the shutdown bound".to_owned());
+                return Err("a listener did not stop within the shutdown bound".to_owned());
             }
             database.close().await;
             Ok(())
@@ -597,7 +616,7 @@ async fn serve_admin(
             let still_serving = tokio::time::timeout(FAILURE_LINGER, &mut server).await.is_err();
             if still_serving {
                 runtime.begin_draining();
-                let _ignored = shutdown_tx.send(());
+                let _ignored = shutdown_tx.send(true);
                 let _ignored = tokio::time::timeout(shutdown_timeout, &mut server).await;
             }
             database.close().await;

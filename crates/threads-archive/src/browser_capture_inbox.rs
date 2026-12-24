@@ -123,6 +123,10 @@ impl<'a> BrowserCaptureInbox<'a> {
         .await
         .map_err(PersistenceError::Query)?;
 
+        crate::library::insert_captured(&mut transaction, capture_id)
+            .await
+            .map_err(PersistenceError::Query)?;
+
         let target = ReportTarget {
             owner: command.user_ref(),
             operation_id: command.operation_id(),

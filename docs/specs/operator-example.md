@@ -10,6 +10,7 @@ configuration loader once its absolute paths exist.
 | Key | Value |
 |---|---|
 | Operator listener | `127.0.0.1:9084` |
+| Product listener | `127.0.0.1:8101` |
 | Database URL | role `ratatoskr_threads`, a placeholder password, `@127.0.0.1:5432/ratatoskr` (the shared database) |
 | Bus URL | `nats://127.0.0.1:4222` |
 | NKey seed path | `/etc/ratatoskr/threads.nkey` |

@@ -158,7 +158,7 @@ state. Telegram is an explicit-capture client, like a share target or the browse
     `credentials`, `credential_audit`, `account_budgets`, `account_sync_checkpoints`, `raw_objects`,
     `posts`, `post_revisions`, `post_relations`, `media`, `captures`, `capture_resolutions`,
     `social_sources`, `social_source_revisions`, `social_analysis_links`, `export_runs`,
-    `export_records`, `tombstones`, `outbox_events`, `inbox_events`, `deletion_operations`,
+    `export_records`, `library_posts`, `tombstones`, `outbox_events`, `inbox_events`, `deletion_operations`,
     `deletion_effects`, `local_source_removals`, `blob_deletion_tasks`, `reresolution_runs`,
     `reresolution_items`, `export_reprocessing_runs`, `export_reprocessing_items`.
 16. Keep private text, notes and raw archives out of logs, and names, text and URLs out of metrics.
@@ -168,6 +168,7 @@ state. Telegram is an explicit-capture client, like a share target or the browse
 | When you change | Read |
 |---|---|
 | Accounts, OAuth or own posts | [Official account](docs/ENGINEERING_RULES.md#official-account-and-oauth) |
+| The read routes | `docs/specs/read-routes.md` |
 | Capture intake or a client source | [Capture](docs/ENGINEERING_RULES.md#explicit-capture), `docs/CAPABILITY_MATRIX.md` |
 | Public resolution, availability or relations | [Resolution](docs/ENGINEERING_RULES.md#public-resolution-and-availability), [Relations](docs/ENGINEERING_RULES.md#relations) |
 | Media bytes, deletion or provider writes | [Media](docs/ENGINEERING_RULES.md#media), [Writes](docs/ENGINEERING_RULES.md#provider-writes) |

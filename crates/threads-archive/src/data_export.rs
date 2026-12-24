@@ -1,12 +1,13 @@
 //! Safe, raw-first Threads Data Export handling.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::PgPool;
 use tokio::io::AsyncRead;
 use uuid::Uuid;
 
 use crate::database::{Database, PersistenceError};
+use crate::library::{self, PostRelation};
 use crate::public_resolution::{PublicResolutionError, RawObjectStore};
 use crate::publishing;
 
@@ -196,6 +197,16 @@ impl DataExportStore {
         let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
         let archive_raw_object_id = load_archive_raw_object(&mut transaction, receipt).await?;
         let mut records_processed = 0_i64;
+        let mut relations: BTreeMap<&str, Vec<PostRelation>> = BTreeMap::new();
+        for relation in &parsed.relations {
+            relations
+                .entry(&relation.referencing_provider_post_id)
+                .or_default()
+                .push(PostRelation {
+                    relation_kind: relation.relation_kind.clone(),
+                    target_post_id: relation.target_provider_post_id.clone(),
+                });
+        }
         for post in &parsed.posts {
             let post_id = record_export_post(&mut transaction, post, archive_raw_object_id).await?;
             record_normalized_post(
@@ -205,6 +216,17 @@ impl DataExportStore {
                 post,
             )
             .await?;
+            library::insert_imported(
+                &mut transaction,
+                receipt.user_ref,
+                receipt.run_id,
+                post,
+                relations
+                    .get(post.provider_post_id.as_str())
+                    .map_or(&[], Vec::as_slice),
+            )
+            .await
+            .map_err(PersistenceError::Query)?;
             publishing::append_export_fact(&mut transaction, receipt.user_ref, post_id)
                 .await
                 .map_err(|error| publish_error(&error))?;

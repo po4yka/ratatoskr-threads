@@ -107,6 +107,7 @@ social_source_revisions
 social_analysis_links
 export_runs
 export_records
+library_posts
 tombstones
 outbox_events
 inbox_events

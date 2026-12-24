@@ -6,6 +6,7 @@ mod raw_object_store;
 pub use raw_object_store::RawObjectStore;
 pub(crate) use raw_object_store::StoredRaw;
 
+use crate::library::{self, PostRelation};
 use crate::permalink::{CanonicalizedUrl, Permalink};
 use crate::publishing;
 use crate::relation::RelationKind;
@@ -293,6 +294,7 @@ impl<'a> PublicResolutionStore<'a> {
         sqlx::query("insert into threads_archive.capture_resolutions (resolution_id, capture_id, outcome, resolver_version, raw_object_id, observed_at) values ($1, $2, 'resolved', $3, $4, $5)")
             .bind(Uuid::now_v7()).bind(capture_id).bind(post.parser_version).bind(raw_object_id).bind(observed_at)
             .execute(&mut *transaction).await.map_err(PersistenceError::Query)?;
+        observe_relations(&mut transaction, capture_id, post).await?;
         publishing::append_fact(&mut transaction, capture_id)
             .await
             .map_err(|error| PersistenceError::Query(sqlx::Error::Protocol(error.to_string())))?;
@@ -335,6 +337,34 @@ fn validate_relation_sources(post: &PublicPost) -> Result<(), PublicResolutionEr
         return Err(PublicResolutionError::RelationSourceMismatch);
     }
     Ok(())
+}
+
+/// Keeps the observed relations also as the evidence of the owner of the capture.
+async fn observe_relations(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    capture_id: Uuid,
+    post: &PublicPost,
+) -> Result<(), PersistenceError> {
+    if post.relations.is_empty() {
+        return Ok(());
+    }
+    let owner: Uuid =
+        sqlx::query_scalar("select user_ref from threads_archive.captures where capture_id = $1")
+            .bind(capture_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(PersistenceError::Query)?;
+    let relations = post
+        .relations
+        .iter()
+        .map(|relation| PostRelation {
+            relation_kind: relation.relation_kind.clone(),
+            target_post_id: relation.target_provider_post_id.clone(),
+        })
+        .collect::<Vec<_>>();
+    library::add_relations(transaction, owner, &post.provider_post_id, &relations)
+        .await
+        .map_err(PersistenceError::Query)
 }
 
 async fn record_relations(
