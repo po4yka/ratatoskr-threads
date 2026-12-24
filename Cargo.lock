@@ -1980,6 +1980,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "nkeys 0.6.0",
  "oem_cp",
+ "ratatoskr-error-contracts",
  "ratatoskr-event-envelope",
  "ratatoskr-identifiers",
  "ratatoskr-operation-contracts",

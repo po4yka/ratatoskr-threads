@@ -248,7 +248,6 @@ async fn official_observation_atomically_swaps_a_captured_post_authority() {
             &PublicPost {
                 provider_post_id: "own-post-001".to_owned(),
                 permalink: permalink.clone(),
-                embed_html: "Synthetic public text".to_owned(),
                 parser_version: PARSER_VERSION,
                 relations: Vec::new(),
             },

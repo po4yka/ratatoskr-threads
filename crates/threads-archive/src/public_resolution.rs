@@ -23,14 +23,15 @@ use uuid::Uuid;
 pub const PARSER_VERSION: &str = "threads-oembed-v1";
 
 /// A normalized public post observation.
+///
+/// It has no text: the oEmbed answer has no field for one, and its `html` may only be shown as an
+/// embed. That HTML stays in the raw evidence and is not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicPost {
     /// Stable provider post identity.
     pub provider_post_id: String,
     /// The provider's canonical permalink.
     pub permalink: Permalink,
-    /// Provider-visible embed HTML, retained as metadata but never executed.
-    pub embed_html: String,
     /// Parser version responsible for this projection.
     pub parser_version: &'static str,
     /// Provider relations observed for this post. Each is normalized into a
@@ -276,9 +277,9 @@ impl<'a> PublicResolutionStore<'a> {
         .bind(raw_object_id).bind(raw.blob_ref).bind(raw.content_hash).bind(raw.byte_size).bind(raw.media_type)
         .execute(&mut *transaction).await.map_err(PersistenceError::Query)?;
         let post_id: Uuid = sqlx::query_scalar(
-            "insert into threads_archive.posts (post_id, provider_post_id, permalink, post_kind, text_content, acquisition_method, saved_authority, upstream_status) values ($1, $2, $3, 'post', $4, 'public_resolution', 'explicit_user_capture', 'active') on conflict (provider_post_id) do update set permalink = excluded.permalink, text_content = excluded.text_content, updated_at = now() returning post_id",
+            "insert into threads_archive.posts (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) values ($1, $2, $3, 'post', 'public_resolution', 'explicit_user_capture', 'active') on conflict (provider_post_id) do update set permalink = excluded.permalink, updated_at = now() returning post_id",
         )
-        .bind(Uuid::now_v7()).bind(&post.provider_post_id).bind(post.permalink.as_str()).bind(&post.embed_html)
+        .bind(Uuid::now_v7()).bind(&post.provider_post_id).bind(post.permalink.as_str())
         .fetch_one(&mut *transaction).await.map_err(PersistenceError::Query)?;
         let revision_id = Uuid::now_v7();
         let observed_at: DateTime<Utc> = sqlx::query_scalar(
@@ -434,6 +435,7 @@ pub fn parse_observation(
     if canonical.permalink() != requested {
         return Err(PublicResolutionError::PermalinkMismatch);
     }
+    string_field(&value, "html")?;
     let provider_post_id = requested
         .as_str()
         .rsplit('/')
@@ -443,7 +445,6 @@ pub fn parse_observation(
     Ok(PublicPost {
         provider_post_id,
         permalink: requested.clone(),
-        embed_html: string_field(&value, "html")?.to_owned(),
         parser_version: PARSER_VERSION,
         relations: Vec::new(),
     })

@@ -51,6 +51,8 @@ and [`permalink-canonicalization`](specs/permalink-canonicalization.md).
 - Validate the size, the MIME type, the schema, the redirects and the URLs of a response.
 - Cache and revalidate according to an explicit policy.
 - Keep the raw response, or a blob reference to it, within the retention policy.
+- Embed HTML is for a front-end view of the post only. Do not take the text, the author or another
+  value out of it, and do not publish it.
 - Sanitize embed HTML before a client renders it, and never execute it on the server.
 - Keep provider access tokens out of request logs and cache keys.
 - When the official resolver is not enough, stop there. Do not parse undocumented private page data.

@@ -10,8 +10,8 @@
 use ratatoskr_event_envelope::EventEnvelope;
 use ratatoskr_identifiers::{Extensions, SocialSourceId, TenantRef, WireTimestamp};
 use ratatoskr_social_contracts::{
-    AcquisitionMethod, SavedAuthority, SocialSourceAnalysisCompleted, SocialSourceCaptured,
-    SocialSourceUpdated, UpstreamAvailability,
+    AcquisitionMethod, CaptureCompleteness, SavedAuthority, SocialSourceAnalysisCompleted,
+    SocialSourceCaptured, SocialSourceUpdated, UpstreamAvailability,
 };
 use ratatoskr_threads_archive::capture::{
     CaptureMethod, CaptureRequest, CaptureStore, ClientSource, SubmitOutcome,
@@ -20,11 +20,14 @@ use ratatoskr_threads_archive::capture::{
 use ratatoskr_threads_archive::knowledge::{CompletionLinkOutcome, KnowledgeCompletionStore};
 use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
 use ratatoskr_threads_archive::public_resolution::{
-    PARSER_VERSION, PublicPost, PublicResolutionStore, RawObjectStore,
+    PARSER_VERSION, PublicPost, PublicResolutionStore, RawObjectStore, RelationInput,
 };
 use ratatoskr_threads_archive::test_support::TestDatabase;
 use std::path::PathBuf;
 use uuid::Uuid;
+
+/// A synthetic oEmbed answer, whose HTML repeats the words of the post.
+const OEMBED: &[u8] = br#"{"html":"<blockquote>Public text</blockquote>"}"#;
 
 #[tokio::test]
 async fn resolved_capture_appends_contract_conformant_captured_fact() {
@@ -35,9 +38,17 @@ async fn resolved_capture_appends_contract_conformant_captured_fact() {
     let raw_root = raw_root();
     let store = PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root));
     store
-        .record(capture_id, &post(), b"{\"html\":\"Public text\"}")
+        .record(capture_id, &post(), OEMBED)
         .await
         .expect("the public observation is preserved");
+    let (stored_text, evidence): (Option<String>, i64) = sqlx::query_as(
+        "select post.text_content, raw.byte_size from threads_archive.posts post \
+         join threads_archive.post_revisions revision on revision.post_id = post.post_id \
+         join threads_archive.raw_objects raw on raw.raw_object_id = revision.raw_object_id",
+    )
+    .fetch_one(database.database.pool())
+    .await
+    .expect("the resolved post reads");
 
     let event: Option<(String, serde_json::Value)> = sqlx::query_as(
         "select event_type, payload from threads_archive.outbox_events \
@@ -80,6 +91,21 @@ async fn resolved_capture_appends_contract_conformant_captured_fact() {
     );
     assert!(fact.source.permalink.is_some());
     assert!(fact.source.raw_blob.is_some());
+    assert_eq!(
+        stored_text, None,
+        "the embed HTML is not the text of the post"
+    );
+    assert_eq!(usize::try_from(evidence), Ok(OEMBED.len()));
+    assert_eq!(fact.source.text, None);
+    assert!(!body.to_string().contains("blockquote"));
+    assert_eq!(fact.source.completeness, CaptureCompleteness::Partial);
+    let codes = fact
+        .source
+        .warnings
+        .iter()
+        .map(|warning| warning.code.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(codes, ["social.source.text_not_available"]);
 }
 
 #[tokio::test]
@@ -90,7 +116,7 @@ async fn matching_knowledge_completion_links_once_to_the_exact_source_revision()
     let capture_id = capture(&database).await;
     let raw_root = raw_root();
     PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root))
-        .record(capture_id, &post(), b"{\"html\":\"Public text\"}")
+        .record(capture_id, &post(), OEMBED)
         .await
         .expect("the public observation is preserved");
     let captured = captured_fact(&database, capture_id).await;
@@ -148,7 +174,7 @@ async fn post_tombstone_appends_deleted_upstream_update_without_erasing_evidence
     let capture_id = capture(&database).await;
     let raw_root = raw_root();
     PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root))
-        .record(capture_id, &post(), b"{\"html\":\"Public text\"}")
+        .record(capture_id, &post(), OEMBED)
         .await
         .expect("the public observation is preserved");
     CaptureStore::new(&database.database)
@@ -167,8 +193,8 @@ async fn post_tombstone_appends_deleted_upstream_update_without_erasing_evidence
     .fetch_all(database.database.pool())
     .await
     .expect("the outbox query answers");
-    let preserved_text: Option<String> = sqlx::query_scalar(
-        "select text_content from threads_archive.posts where post_id = \
+    let preserved_evidence: i64 = sqlx::query_scalar(
+        "select count(*) from threads_archive.post_revisions where post_id = \
          (select post_id from threads_archive.captures where capture_id = $1)",
     )
     .bind(capture_id)
@@ -200,7 +226,8 @@ async fn post_tombstone_appends_deleted_upstream_update_without_erasing_evidence
         update.source.upstream_availability,
         UpstreamAvailability::DeletedUpstream
     );
-    assert_eq!(preserved_text.as_deref(), Some("Public text"));
+    assert_eq!(preserved_evidence, 1);
+    assert!(update.source.raw_blob.is_some());
     assert!(
         events
             .iter()
@@ -217,15 +244,15 @@ async fn foreign_or_stale_knowledge_completion_does_not_link() {
     let raw_root = raw_root();
     let resolution = PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root));
     resolution
-        .record(capture_id, &post(), b"{\"html\":\"Public text\"}")
+        .record(capture_id, &post(), OEMBED)
         .await
         .expect("the first public observation is preserved");
     let original = captured_fact(&database, capture_id).await;
     resolution
         .record(
             capture_id,
-            &post_with_text("Changed public text"),
-            b"{\"html\":\"Changed public text\"}",
+            &post_with_relation(),
+            br#"{"html":"<blockquote>Changed public text</blockquote>"}"#,
         )
         .await
         .expect("the changed public observation is preserved");
@@ -449,19 +476,25 @@ async fn capture(database: &TestDatabase) -> Uuid {
 }
 
 fn post() -> PublicPost {
-    post_with_text("Public text")
-}
-
-fn post_with_text(embed_html: &str) -> PublicPost {
     let permalink = CanonicalizedUrl::try_from("https://www.threads.net/@example/post/Dz9qL")
         .expect("fixture permalink normalizes");
     PublicPost {
         provider_post_id: "Dz9qL".to_owned(),
         permalink: permalink.permalink().clone(),
-        embed_html: embed_html.to_owned(),
         parser_version: PARSER_VERSION,
         relations: Vec::new(),
     }
+}
+
+fn post_with_relation() -> PublicPost {
+    let mut post = post();
+    post.relations.push(RelationInput {
+        referencing_provider_post_id: post.provider_post_id.clone(),
+        relation_kind: "quote".to_owned(),
+        target_provider_post_id: "Quoted1".to_owned(),
+        target_permalink: None,
+    });
+    post
 }
 
 fn raw_root() -> PathBuf {

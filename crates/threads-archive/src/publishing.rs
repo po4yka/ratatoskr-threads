@@ -1,10 +1,11 @@
 //! Transactional publication of Threads social-source facts.
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use ratatoskr_error_contracts::{ErrorCode, WarningEnvelope};
 use ratatoskr_event_envelope::{EventEnvelope, EventPayload};
 use ratatoskr_identifiers::{
     BlobOwner, BlobRef, ContentDigest, DigestAlgorithm, DigestHex, EntityLocalId, Extensions,
-    MediaType, SocialSourceId, TenantRef, WireTimestamp,
+    MediaType, SafeMessage, SocialSourceId, TenantRef, WireTimestamp,
 };
 use ratatoskr_social_contracts::{
     AcquisitionMethod, CaptureCompleteness, Platform, PostPermalink, PostText, RemovalReason,
@@ -355,6 +356,19 @@ async fn build_snapshot(
         snapshot_authority,
         origin.operation_id,
     )?;
+    let text = text
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|value| PostText::parse(value).map_err(|error| violation(origin.operation_id, error)))
+        .transpose()?;
+    let (completeness, warnings) = if text.is_some() {
+        (CaptureCompleteness::Complete, Vec::new())
+    } else {
+        (
+            CaptureCompleteness::Partial,
+            vec![missing_text(origin.operation_id)?],
+        )
+    };
     Ok(SocialSourceSnapshot {
         social_source_id: SocialSourceId::parse(&social_source_id.to_string())
             .map_err(|error| violation(origin.operation_id, error))?,
@@ -373,13 +387,7 @@ async fn build_snapshot(
             .map(|value| timestamp(value, origin.operation_id))
             .transpose()?,
         captured_at: timestamp(origin.captured_at, origin.operation_id)?,
-        text: text
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                PostText::parse(value).map_err(|error| violation(origin.operation_id, error))
-            })
-            .transpose()?,
+        text,
         media: Vec::new(),
         relations,
         folders: Vec::new(),
@@ -395,10 +403,22 @@ async fn build_snapshot(
         }),
         acquisition: acquisition_method(snapshot_acquisition, origin.operation_id)?,
         saved_authority: saved_authority(snapshot_authority, origin.operation_id)?,
-        completeness: CaptureCompleteness::Complete,
+        completeness,
         upstream_availability: availability(&upstream_status, origin.operation_id)?,
         checkpoint: None,
-        warnings: Vec::new(),
+        warnings,
+        extensions: Extensions::default(),
+    })
+}
+
+/// Says why a snapshot has no text. The public resolver never supplies one.
+fn missing_text(operation_id: Uuid) -> Result<WarningEnvelope, PublishError> {
+    Ok(WarningEnvelope {
+        code: ErrorCode::parse("social.source.text_not_available")
+            .map_err(|error| violation(operation_id, error))?,
+        message: SafeMessage::parse("No supported source gave the text of the post.")
+            .map_err(|error| violation(operation_id, error))?,
+        field_path: None,
         extensions: Extensions::default(),
     })
 }

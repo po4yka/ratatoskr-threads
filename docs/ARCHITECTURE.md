@@ -291,8 +291,8 @@ A resolution result may include:
 
 - provider post ID;
 - canonical permalink;
-- public author metadata;
-- text;
+- public author metadata, where a surface has a field for it;
+- text, where a surface has a field for it; oEmbed has none;
 - publication timestamp;
 - reply/quote relation hints;
 - media/embed metadata;
