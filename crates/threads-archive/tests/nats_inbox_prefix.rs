@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_nats::jetstream;
 use futures_util::StreamExt as _;
 use ratatoskr_threads_archive::nats::{
-    self, COMMAND_STREAM, COMMAND_SUBJECT, CONSUMER_NAME, INBOX_PREFIX, NatsConnection,
+    self, ACKS_DURABLE, ACKS_SUBJECT, COMMAND_STREAM, COMMAND_SUBJECT, CONSUMER_NAME, INBOX_PREFIX,
 };
 use ratatoskr_threads_archive::removal_acknowledgement::ResendPolicy;
 use ratatoskr_threads_archive::test_support::TestDatabase;
@@ -22,14 +22,16 @@ use uuid::Uuid;
 
 mod common;
 mod enforcing;
+mod worker;
 
 use common::threads_command;
 use enforcing::Enforcing;
+use worker::Worker;
 
 const EVENTS_STREAM: &str = "ratatoskr_events";
 const REPORT_SUBJECT: &str = "evt.platform.operation.reported.v1";
 
-/// Creates what Edge creates: both streams and the one durable the Threads identity may use.
+/// Creates what Edge creates: both streams and the two durables the Threads identity may use.
 async fn provision(context: &jetstream::Context) {
     let commands = context
         .get_or_create_stream(jetstream::stream::Config {
@@ -48,7 +50,7 @@ async fn provision(context: &jetstream::Context) {
         })
         .await
         .expect("the command durable exists");
-    context
+    let events = context
         .get_or_create_stream(jetstream::stream::Config {
             name: EVENTS_STREAM.to_owned(),
             subjects: vec!["evt.>".to_owned()],
@@ -56,6 +58,15 @@ async fn provision(context: &jetstream::Context) {
         })
         .await
         .expect("the event stream exists");
+    events
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(ACKS_DURABLE.to_owned()),
+            filter_subject: ACKS_SUBJECT.to_owned(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ..jetstream::consumer::pull::Config::default()
+        })
+        .await
+        .expect("the acknowledgement durable exists");
 }
 
 #[tokio::test]
@@ -77,29 +88,13 @@ async fn the_connection_completes_jetstream_requests_under_its_inbox_prefix() {
     let seed_path = broker.directory.join("threads.nkey");
     std::fs::write(&seed_path, threads_keys.seed().expect("a Threads seed"))
         .expect("the seed is written");
-    let connection = NatsConnection::connect_with_nkey(&broker.url(), &seed_path)
+    let client = nats::connect(&broker.url(), Some(&seed_path))
         .await
         .expect("the service connects through its own connection function");
     assert_eq!(INBOX_PREFIX, "_INBOX_threads");
-    nats::ensure_command_consumer(&connection)
-        .await
-        .expect("the command durable verifies under the Threads stanza");
 
     let database = TestDatabase::create().await.expect("a test database");
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let worker_database = database.database.clone();
-    let worker_connection = connection.clone();
-    let worker = tokio::spawn(async move {
-        nats::run(
-            &worker_connection,
-            &worker_database,
-            ResendPolicy::default(),
-            async move {
-                let _ignored = stop_rx.await;
-            },
-        )
-        .await
-    });
+    let worker = Worker::start(&client, &database.database, ResendPolicy::default());
 
     admin_context
         .publish(
@@ -127,7 +122,7 @@ async fn the_connection_completes_jetstream_requests_under_its_inbox_prefix() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let published = loop {
         let published: i64 = sqlx::query_scalar(
-            "select count(*) from threads_archive.outbox_events where published_at is not null",
+            "select count(*) from threads_archive.outbox where published_at is not null",
         )
         .fetch_one(database.database.pool())
         .await
@@ -139,12 +134,12 @@ async fn the_connection_completes_jetstream_requests_under_its_inbox_prefix() {
     };
     assert_eq!(published, 1, "the report publication was acknowledged");
 
-    stop_tx.send(()).expect("stopping the worker");
-    tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .expect("the worker stops")
-        .expect("the worker task joins")
-        .expect("the worker exits cleanly");
+    assert!(
+        worker.readiness.is_ready(),
+        "every durable verifies under the Threads stanza: {:?}",
+        worker.readiness.components()
+    );
+    worker.stop().await;
     database
         .cleanup()
         .await

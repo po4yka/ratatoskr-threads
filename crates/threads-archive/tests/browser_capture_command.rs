@@ -7,6 +7,7 @@ use ratatoskr_identifiers::{
     CommandId, ContentDigest, DigestAlgorithm, DigestHex, EntityRef, EventId, Extensions,
     OperationId, TenantRef, UserId, WireTimestamp,
 };
+use ratatoskr_service_runtime::{Disposition, Incoming, Processor as _};
 use ratatoskr_social_contracts::{
     AcquisitionMethod, PostPermalink, SavedAuthority, SocialCaptureProvider,
     SocialCaptureRequested, queued_report, report_envelope,
@@ -14,9 +15,8 @@ use ratatoskr_social_contracts::{
 use uuid::Uuid;
 
 use ratatoskr_threads_archive::browser_capture_command::BrowserCaptureCommand;
-use ratatoskr_threads_archive::browser_capture_inbox::{
-    BrowserCaptureDelivery, BrowserCaptureInbox,
-};
+use ratatoskr_threads_archive::browser_capture_inbox::{BrowserCaptureHandler, accept};
+use ratatoskr_threads_archive::nats;
 use ratatoskr_threads_archive::test_support::TestDatabase;
 
 fn browser_command(provider: SocialCaptureProvider) -> CommandEnvelope {
@@ -86,17 +86,44 @@ fn threads_consumer_accepts_only_threads_browser_capture_with_closed_provenance(
     );
 }
 
+/// Stores the capture of `command` as the consumer does, and returns it.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a failed write is the failure"
+)]
+async fn accepted(database: &TestDatabase, command: &BrowserCaptureCommand) -> Uuid {
+    let mut transaction = database
+        .database
+        .pool()
+        .begin()
+        .await
+        .expect("a transaction begins");
+    let capture_id = accept(&mut transaction, command)
+        .await
+        .expect("the command persists");
+    transaction.commit().await.expect("the capture commits");
+    capture_id
+}
+
 #[tokio::test]
 async fn threads_command_is_deduplicated_with_capture_provenance_and_queued_operation_report() {
     let database = TestDatabase::create().await.expect("a test database");
-    let command = BrowserCaptureCommand::parse(&browser_command(SocialCaptureProvider::Threads))
-        .expect("the Threads command is accepted");
-    let inbox = BrowserCaptureInbox::new(&database.database);
+    let envelope = browser_command(SocialCaptureProvider::Threads);
+    let command = BrowserCaptureCommand::parse(&envelope).expect("the Threads command is accepted");
+    let message = Incoming::new(
+        nats::COMMAND_SUBJECT,
+        envelope
+            .to_canonical_json()
+            .expect("the command serializes"),
+    );
+    let consumer = nats::processor(
+        &database.database,
+        nats::CONSUMER_NAME,
+        BrowserCaptureHandler,
+    )
+    .expect("the consumer builds");
 
-    let first = inbox.deliver(&command).await.expect("the command persists");
-    let capture_id = first
-        .capture_id()
-        .expect("the first command delivery must be accepted");
+    assert_eq!(consumer.process(&message).await, Disposition::Done);
     let capture: (
         String,
         String,
@@ -105,9 +132,8 @@ async fn threads_command_is_deduplicated_with_capture_provenance_and_queued_oper
         chrono::DateTime<chrono::Utc>,
     ) = sqlx::query_as(
         "select original_url, acquisition_method, saved_authority, client_source, captured_at \
-         from threads_archive.captures where capture_id = $1",
+         from threads_archive.captures",
     )
-    .bind(capture_id)
     .fetch_one(database.database.pool())
     .await
     .expect("the capture is stored");
@@ -118,8 +144,8 @@ async fn threads_command_is_deduplicated_with_capture_provenance_and_queued_oper
     assert_eq!(capture.4, command.captured_at());
 
     let report: serde_json::Value = sqlx::query_scalar(
-        "select payload from threads_archive.outbox_events \
-         where event_type = 'platform.operation.reported.v1'",
+        "select payload from threads_archive.outbox \
+         where subject = 'evt.platform.operation.reported.v1'",
     )
     .fetch_one(database.database.pool())
     .await
@@ -129,12 +155,15 @@ async fn threads_command_is_deduplicated_with_capture_provenance_and_queued_oper
     assert!(report["payload"].get("warnings").is_none());
 
     assert_eq!(
-        inbox
-            .deliver(&command)
-            .await
-            .expect("a duplicate is absorbed"),
-        BrowserCaptureDelivery::Duplicate
+        consumer.process(&message).await,
+        Disposition::Done,
+        "a duplicate is absorbed"
     );
+    let reports: i64 = sqlx::query_scalar("select count(*) from threads_archive.outbox")
+        .fetch_one(database.database.pool())
+        .await
+        .expect("counting reports");
+    assert_eq!(reports, 1, "redelivery must not report again");
     let captures: i64 = sqlx::query_scalar("select count(*) from threads_archive.captures")
         .fetch_one(database.database.pool())
         .await
@@ -161,12 +190,7 @@ async fn intake_stores_operation_and_schedules_resolution() {
     let command = BrowserCaptureCommand::parse(&browser_command(SocialCaptureProvider::Threads))
         .expect("the Threads command is accepted");
 
-    let capture_id = BrowserCaptureInbox::new(&database.database)
-        .deliver(&command)
-        .await
-        .expect("the command persists")
-        .capture_id()
-        .expect("the first delivery is accepted");
+    let capture_id = accepted(&database, &command).await;
 
     let (operation_id, command_id, attempts, reported_at, due_at, due_now): Bookkeeping =
         sqlx::query_as(
@@ -185,23 +209,13 @@ async fn intake_stores_operation_and_schedules_resolution() {
     assert!(due_at.is_some(), "resolution must be scheduled at intake");
     assert_eq!(due_now, Some(true), "resolution is due immediately");
 
-    let (event_id, aggregate_id, correlation_id, causation_id, payload): (
-        Uuid,
-        Uuid,
-        Option<Uuid>,
-        Option<Uuid>,
-        serde_json::Value,
-    ) = sqlx::query_as(
-        "select event_id, aggregate_id, correlation_id, causation_id, payload \
-         from threads_archive.outbox_events \
-         where aggregate_type = 'capture' and event_type = 'platform.operation.reported.v1'",
+    let (event_id, payload): (Uuid, serde_json::Value) = sqlx::query_as(
+        "select message_id, payload from threads_archive.outbox \
+         where subject = 'evt.platform.operation.reported.v1'",
     )
     .fetch_one(database.database.pool())
     .await
     .expect("exactly one queued report is durable");
-    assert_eq!(aggregate_id, capture_id);
-    assert_eq!(correlation_id, Some(command.operation_id().0));
-    assert_eq!(causation_id, Some(command.command_id()));
 
     let mut expected = report_envelope(
         "ratatoskr-threads",
@@ -233,12 +247,7 @@ async fn a_command_whose_permalink_carries_a_percent_encoded_query_is_recorded_f
     ))
     .expect("a tracking parameter with an escape does not refuse the command");
 
-    let capture_id = BrowserCaptureInbox::new(&database.database)
-        .deliver(&command)
-        .await
-        .expect("the command persists")
-        .capture_id()
-        .expect("the first delivery is accepted");
+    let capture_id = accepted(&database, &command).await;
 
     let (canonical, status): (String, String) = sqlx::query_as(
         "select canonical_url, status from threads_archive.captures where capture_id = $1",
@@ -254,8 +263,8 @@ async fn a_command_whose_permalink_carries_a_percent_encoded_query_is_recorded_f
     );
 
     let statuses: Vec<serde_json::Value> = sqlx::query_scalar(
-        "select payload->'payload'->'status' from threads_archive.outbox_events \
-         where event_type = 'platform.operation.reported.v1'",
+        "select payload->'payload'->'status' from threads_archive.outbox \
+         where subject = 'evt.platform.operation.reported.v1'",
     )
     .fetch_all(database.database.pool())
     .await

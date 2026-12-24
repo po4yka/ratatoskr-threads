@@ -8,8 +8,9 @@ Threads' API surface is limited and evolving, and the monolith captured Threads 
 
 Explicit capture, public resolution, own-account synchronization, and Data Export are implemented.
 `Supported` speaks of the code, not of the product: the product offers `ExplicitCapture` with
-`PublicResolution`, and `DataExport`. It does not offer `OwnAccountSync`, which nothing in the service
-starts.
+`PublicResolution`. `DataExport` is library code that a user cannot start, and its entry point waits
+for a decision of the owner. The product does not offer `OwnAccountSync`, which nothing in the service
+starts either.
 Own-account synchronization runs only when current official capability evaluation allows it, records
 an opaque completed-page checkpoint, and never treats limited provider pages as account-history or
 native-Saved completeness. Data Export is a bounded, raw-first `threads-export-v1` observation,

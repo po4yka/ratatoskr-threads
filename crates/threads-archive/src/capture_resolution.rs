@@ -10,11 +10,11 @@
 //! The cross-repository behaviour (report shape, retry schedule, exactly-once rule) is
 //! XR-021 CONTRACTS.md section S10 (CD1, CD2, CD5, CD7).
 
-use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ratatoskr_identifiers::{OperationId, SocialSourceId};
+use ratatoskr_service_runtime::{Attempt as Supervised, BoxError};
 use ratatoskr_social_contracts::{
     SocialContractError, SourceUnavailability, preserved_report, unavailable_report,
 };
@@ -165,16 +165,12 @@ pub enum ResolverError {
     /// A terminal report did not satisfy its contract.
     #[error("the terminal operation report is not contract-valid")]
     Report(#[from] SocialContractError),
-    /// A terminal report could not be rendered.
-    #[error("the terminal operation report could not be serialized")]
-    Serialization(#[from] serde_json::Error),
 }
 
 impl From<ReportError> for ResolverError {
     fn from(error: ReportError) -> Self {
         match error {
             ReportError::Contract(error) => Self::Report(error),
-            ReportError::Serialization(error) => Self::Serialization(error),
             ReportError::Persistence(error) => Self::Persistence(PersistenceError::Query(error)),
         }
     }
@@ -237,25 +233,31 @@ impl CaptureResolver {
         }
     }
 
-    /// Runs passes every poll interval until `stop` resolves.
+    /// Runs passes every poll interval until the shutdown, as one attempt of a supervised task. It
+    /// is ready once the archive answers, whatever the provider does.
     ///
-    /// A pass that has started always finishes before `stop` is looked at again.
+    /// The shutdown ends a pass anywhere. Every write is a transaction of its own, so an
+    /// interrupted capture is claimed again when its lease ends.
     ///
     /// # Errors
     ///
-    /// Returns [`ResolverError`] as soon as a pass fails: the caller restarts the resolver, and the
-    /// claim lease makes that safe.
-    pub async fn run(&self, stop: impl Future<Output = ()> + Send) -> Result<(), ResolverError> {
-        tokio::pin!(stop);
-        let mut ticker = tokio::time::interval(self.policy.poll_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut stop => return Ok(()),
-                _ = ticker.tick() => { self.run_due_once(Utc::now()).await?; }
+    /// Returns [`ResolverError`] as soon as a pass fails: the supervisor starts the resolver again,
+    /// and the claim lease makes that safe.
+    pub async fn run(&self, attempt: Supervised) -> Result<(), BoxError> {
+        let passes = async {
+            loop {
+                let now = Utc::now();
+                let due = self.claim(now).await?;
+                attempt.component.ready();
+                self.resolve(due, now).await?;
+                tokio::time::sleep(self.policy.poll_interval).await;
             }
-        }
+        };
+        attempt
+            .shutdown
+            .run_until_cancelled(passes)
+            .await
+            .unwrap_or(Ok(()))
     }
 
     /// Runs one pass over the captures that are due at `now`.
@@ -269,6 +271,14 @@ impl CaptureResolver {
     /// never an error: it is classified, retried or reported.
     pub async fn run_due_once(&self, now: DateTime<Utc>) -> Result<RunSummary, ResolverError> {
         let due = self.claim(now).await?;
+        self.resolve(due, now).await
+    }
+
+    async fn resolve(
+        &self,
+        due: Vec<Due>,
+        now: DateTime<Utc>,
+    ) -> Result<RunSummary, ResolverError> {
         let mut summary = RunSummary {
             claimed: due.len(),
             reported: 0,

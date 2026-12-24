@@ -1,5 +1,5 @@
 //! A removal Threads published is kept and published again until Knowledge acknowledges it (XR-021
-//! CONTRACTS.md R5-11 rule 4): the pump sends the same bytes again under the same `Nats-Msg-Id`,
+//! CONTRACTS.md R5-11 rule 4): the relay sends the same bytes again under the same `Nats-Msg-Id`,
 //! the consumer of the Edge-provisioned durable `ratatoskr_threads_deletion_acks` ends the resend,
 //! and a message that cannot be attributed to Knowledge is terminated. The broker is a private
 //! `nats-server` enforcing the Threads stanza of `deploy/nats/identity.conf`.
@@ -15,21 +15,19 @@ use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
 use ratatoskr_threads_archive::Database;
-use ratatoskr_threads_archive::deletion_acks::{
-    AcksError, AcksSummary, DURABLE, EVENTS_STREAM, FILTER_SUBJECT, consume_deletion_acks,
-    ensure_acks_consumer,
-};
 use ratatoskr_threads_archive::nats::{
-    self, COMMAND_STREAM, COMMAND_SUBJECT, CONSUMER_NAME, NatsConnection,
+    self, ACKS_DURABLE as DURABLE, ACKS_SUBJECT as FILTER_SUBJECT, COMMAND_STREAM, COMMAND_SUBJECT,
+    CONSUMER_NAME, EVENTS_STREAM,
 };
 use ratatoskr_threads_archive::removal_acknowledgement::ResendPolicy;
 use ratatoskr_threads_archive::test_support::TestDatabase;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod enforcing;
+mod worker;
 
 use enforcing::Enforcing;
+use worker::Worker;
 
 const OWNER: &str = "user:018f0000-0000-7000-8000-000000000005";
 const OTHER_OWNER: &str = "user:018f0000-0000-7000-8000-000000000006";
@@ -43,7 +41,7 @@ struct Harness {
     _broker: Enforcing,
     edge: jetstream::Context,
     events: jetstream::stream::Stream,
-    connection: NatsConnection,
+    client: async_nats::Client,
     database: TestDatabase,
 }
 
@@ -112,14 +110,14 @@ impl Harness {
             .expect("Edge provisions the acknowledgement durable");
         let seed_path = broker.directory.join("threads.nkey");
         std::fs::write(&seed_path, threads_keys.seed().expect("a seed")).expect("the seed");
-        let connection = NatsConnection::connect_with_nkey(&broker.url(), &seed_path)
+        let client = nats::connect(&broker.url(), Some(&seed_path))
             .await
             .expect("the service connects under the Threads stanza");
         Self {
             _broker: broker,
             edge,
             events,
-            connection,
+            client,
             database: TestDatabase::create().await.expect("a test database"),
         }
     }
@@ -128,16 +126,21 @@ impl Harness {
         &self.database.database
     }
 
-    /// Replaces the acknowledgement durable by one with another shape.
-    async fn reprovision(&self, filter: &str, ack_wait: Duration) {
-        self.events
-            .delete_consumer(DURABLE)
-            .await
-            .expect("the durable is deleted");
-        self.events
-            .create_consumer(durable_config(DURABLE, filter, ack_wait))
-            .await
-            .expect("Edge provisions the durable again");
+    /// Runs the tasks of the service with `policy`.
+    fn run(&self, policy: ResendPolicy) -> Worker {
+        Worker::start(&self.client, self.database(), policy)
+    }
+
+    /// The number of messages of the acknowledgement durable that have `outcome` in the inbox.
+    async fn consumed(&self, outcome: &str) -> i64 {
+        sqlx::query_scalar(
+            "select count(*) from threads_archive.inbox where consumer = $1 and outcome = $2",
+        )
+        .bind(DURABLE)
+        .bind(outcome)
+        .fetch_one(self.database().pool())
+        .await
+        .expect("the inbox reads")
     }
 
     async fn publish(&self, subject: &str, body: String) -> u64 {
@@ -208,7 +211,7 @@ impl Harness {
     }
 }
 
-/// A removal envelope of `OWNER`; the row's `event_id` is the envelope's.
+/// A removal envelope of `OWNER`; the row's `message_id` is its `event_id`.
 fn removal_envelope(id: Uuid, owner: &str) -> serde_json::Value {
     serde_json::json!({
         "event_id": id,
@@ -232,12 +235,10 @@ fn removal_envelope(id: Uuid, owner: &str) -> serde_json::Value {
 async fn insert_removal(database: &Database, owner: &str) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, occurred_at) \
-         values ($1, 'social.source.removed.v1', 'capture', $2, $3, now())",
+        "insert into threads_archive.outbox (message_id, subject, payload) \
+         values ($1, 'evt.social.source.removed.v1', $2)",
     )
     .bind(id)
-    .bind(Uuid::now_v7())
     .bind(removal_envelope(id, owner))
     .execute(database.pool())
     .await
@@ -249,7 +250,7 @@ async fn insert_removal(database: &Database, owner: &str) -> Uuid {
 async fn row_state(database: &Database, id: Uuid) -> (bool, Option<String>, i32, bool) {
     sqlx::query_as(
         "select acknowledged_at is not null, ack_outcome, resend_count, published_at is not null \
-           from threads_archive.outbox_events where event_id = $1",
+           from threads_archive.outbox where message_id = $1",
     )
     .bind(id)
     .fetch_one(database.pool())
@@ -325,35 +326,6 @@ impl Answer {
     }
 }
 
-/// A running acknowledgement consumer whose summary is read when it stops.
-struct Running {
-    stop: tokio::sync::watch::Sender<bool>,
-    handle: JoinHandle<Result<AcksSummary, AcksError>>,
-}
-
-impl Running {
-    fn start(harness: &Harness) -> Self {
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        let connection = harness.connection.clone();
-        let database = harness.database().clone();
-        let handle = tokio::spawn(async move {
-            consume_deletion_acks(&connection, &database, async move {
-                let _ = stopped.wait_for(|requested| *requested).await;
-            })
-            .await
-        });
-        Self { stop, handle }
-    }
-
-    async fn finish(self) -> AcksSummary {
-        let _ = self.stop.send(true);
-        self.handle
-            .await
-            .expect("the consumer task does not panic")
-            .expect("the consumer stops cleanly")
-    }
-}
-
 /// Captures the log lines of the process-global subscriber the refusal test depends on.
 #[derive(Clone, Default)]
 struct LogBuffer(Arc<Mutex<Vec<u8>>>);
@@ -404,20 +376,9 @@ async fn an_unacknowledged_removal_is_published_again_until_knowledge_acknowledg
     let harness = Harness::start().await;
     let id = insert_removal(harness.database(), OWNER).await;
     let policy = ResendPolicy::new(Duration::from_millis(400), Duration::from_secs(2));
-    let (stop_pump, pump_stopped) = tokio::sync::oneshot::channel::<()>();
-    let pump = {
-        let connection = harness.connection.clone();
-        let database = harness.database().clone();
-        tokio::spawn(async move {
-            nats::run(&connection, &database, policy, async move {
-                let _ = pump_stopped.await;
-            })
-            .await
-        })
-    };
-    let consumer = Running::start(&harness);
+    let worker = harness.run(policy);
 
-    eprintln!("transcript: the pump publishes the removal {id}");
+    eprintln!("transcript: the relay publishes the removal {id}");
     wait_for("the first copy in the stream", async || {
         harness.removal_copies().await.len() == 1
     })
@@ -427,7 +388,7 @@ async fn an_unacknowledged_removal_is_published_again_until_knowledge_acknowledg
         "the first publish is not an acknowledgement"
     );
 
-    eprintln!("transcript: no acknowledgement arrives; the pump publishes the same bytes again");
+    eprintln!("transcript: no acknowledgement arrives; the relay publishes the same bytes again");
     wait_for("the second copy in the stream", async || {
         harness.removal_copies().await.len() >= 2
     })
@@ -448,14 +409,9 @@ async fn an_unacknowledged_removal_is_published_again_until_knowledge_acknowledg
         copies.iter().all(|copy| copy == &copies[0]),
         "every copy has the same Nats-Msg-Id and the same bytes"
     );
-    // The pump records a republish only after the broker acknowledged it, so the second copy can
-    // be in the stream before `resend_count` moves. Wait for the row instead of reading it once.
-    wait_for("the republish to be recorded", async || {
-        let (acknowledged, _, resend_count, published) = row_state(harness.database(), id).await;
-        assert!(!acknowledged, "no acknowledgement was sent yet");
-        published && resend_count >= 1
-    })
-    .await;
+    let (acknowledged, _, resend_count, _) = row_state(harness.database(), id).await;
+    assert!(!acknowledged, "no acknowledgement was sent yet");
+    assert!(resend_count >= 1, "the copy is counted");
 
     eprintln!("transcript: Knowledge acknowledges the removal as applied");
     let sequence = harness
@@ -484,12 +440,8 @@ async fn an_unacknowledged_removal_is_published_again_until_knowledge_acknowledg
     eprintln!(
         "transcript: {settled} copies in the stream after the acknowledgement, unchanged 3.5 s later"
     );
-    let summary = consumer.finish().await;
-    assert_eq!(summary.applied, 1, "{summary:?}");
-    let _ = stop_pump.send(());
-    pump.await
-        .expect("the pump task joins")
-        .expect("the pump stops cleanly");
+    assert_eq!(harness.consumed("applied").await, 1);
+    worker.stop().await;
     harness.finish().await;
 }
 
@@ -499,14 +451,14 @@ async fn a_refused_acknowledgement_stops_the_resend_and_is_surfaced_without_cont
     let harness = Harness::start().await;
     let id = insert_removal(harness.database(), OWNER).await;
     sqlx::query(
-        "update threads_archive.outbox_events set published_at = now(), \
-         next_resend_at = now() where event_id = $1",
+        "update threads_archive.outbox set published_at = now() \
+         where message_id = $1",
     )
     .bind(id)
     .execute(harness.database().pool())
     .await
-    .expect("the removal is published and due");
-    let consumer = Running::start(&harness);
+    .expect("the removal is published");
+    let worker = harness.run(ResendPolicy::default());
 
     let sequence = harness
         .publish(ACK_SUBJECT, Answer::refused(id).document())
@@ -519,8 +471,7 @@ async fn a_refused_acknowledgement_stops_the_resend_and_is_surfaced_without_cont
 
     let state = row_state(harness.database(), id).await;
     assert_eq!(state.1.as_deref(), Some("refused"), "{state:?}");
-    let summary = consumer.finish().await;
-    assert_eq!((summary.refused, summary.applied), (1, 0), "{summary:?}");
+    worker.stop().await;
     let rendered = metrics.render();
     assert!(
         rendered.contains("threads_tombstone_refused_total 1"),
@@ -544,7 +495,7 @@ async fn messages_that_name_no_row_are_ignored_and_unattributable_ones_are_termi
     let harness = Harness::start().await;
     let removal = insert_removal(harness.database(), OWNER).await;
     let other = insert_removal(harness.database(), OTHER_OWNER).await;
-    let consumer = Running::start(&harness);
+    let worker = harness.run(ResendPolicy::default());
 
     // Valid acknowledgements that match nothing: an unknown id, the other tenant's row named
     // with the wrong owner, and a row of another family.
@@ -582,75 +533,26 @@ async fn messages_that_name_no_row_are_ignored_and_unattributable_ones_are_termi
     }
     harness.wait_until_consumed(last).await;
 
-    let summary = consumer.finish().await;
+    assert_eq!(harness.consumed("skipped").await, 3);
     assert_eq!(
-        summary,
-        AcksSummary {
-            applied: 0,
-            refused: 0,
-            ignored: 3,
-            terminated: 4,
-            retried: 0,
-        }
+        harness.consumed("rejected").await,
+        3,
+        "the message without an id is refused before the inbox"
     );
+    assert_eq!(harness.consumed("applied").await, 0);
     for id in [removal, other] {
         let state = row_state(harness.database(), id).await;
         assert!(!state.0, "no row was acknowledged: {state:?}");
     }
 
     // A valid acknowledgement after the noise still works: the consumer was not poisoned.
-    let consumer = Running::start(&harness);
     let sequence = harness
         .publish(ACK_SUBJECT, Answer::applied(removal).document())
         .await;
     harness.wait_until_consumed(sequence).await;
-    assert_eq!(consumer.finish().await.applied, 1);
+    assert_eq!(harness.consumed("applied").await, 1);
     assert!(row_state(harness.database(), removal).await.0);
-    harness.finish().await;
-}
-
-#[tokio::test]
-async fn a_durable_that_differs_from_its_spec_keeps_the_consumer_from_starting() {
-    let harness = Harness::start().await;
-    ensure_acks_consumer(&harness.connection)
-        .await
-        .expect("the Edge-provisioned durable verifies");
-
-    harness
-        .reprovision("evt.knowledge.deletion.>", Duration::from_secs(30))
-        .await;
-    assert!(
-        matches!(
-            ensure_acks_consumer(&harness.connection).await,
-            Err(AcksError::Bus(_))
-        ),
-        "another filter is refused"
-    );
-    let stop = std::future::pending::<()>();
-    assert!(
-        consume_deletion_acks(&harness.connection, harness.database(), stop)
-            .await
-            .is_err(),
-        "the consumer does not run over the wrong filter"
-    );
-
-    harness
-        .reprovision(FILTER_SUBJECT, Duration::from_mins(1))
-        .await;
-    assert!(
-        matches!(
-            ensure_acks_consumer(&harness.connection).await,
-            Err(AcksError::Bus(_))
-        ),
-        "another ack wait is refused"
-    );
-
-    harness
-        .reprovision(FILTER_SUBJECT, Duration::from_secs(30))
-        .await;
-    ensure_acks_consumer(&harness.connection)
-        .await
-        .expect("the right shape verifies again");
+    worker.stop().await;
     harness.finish().await;
 }
 
@@ -667,18 +569,17 @@ async fn the_identity_reaches_its_own_durable_and_no_sibling_s() {
         .await
         .expect("Edge provisions a sibling's durable");
 
-    ensure_acks_consumer(&harness.connection)
+    let service = jetstream::new(harness.client.clone());
+    service
+        .get_consumer_from_stream::<jetstream::consumer::pull::Config, _, _>(DURABLE, EVENTS_STREAM)
         .await
         .expect("its own durable is reachable under the stanza");
     let sibling = tokio::time::timeout(
         Duration::from_secs(10),
-        harness
-            .connection
-            .jetstream()
-            .get_consumer_from_stream::<jetstream::consumer::pull::Config, _, _>(
-                "ratatoskr_x_deletion_acks",
-                EVENTS_STREAM,
-            ),
+        service.get_consumer_from_stream::<jetstream::consumer::pull::Config, _, _>(
+            "ratatoskr_x_deletion_acks",
+            EVENTS_STREAM,
+        ),
     )
     .await;
     assert!(

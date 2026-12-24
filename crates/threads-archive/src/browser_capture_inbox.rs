@@ -1,53 +1,22 @@
 //! Durable, at-least-once intake for Platform-routed Threads captures.
 
-use ratatoskr_operation_contracts::OperationReported;
-use ratatoskr_social_contracts::{SocialContractError, queued_report};
-use sqlx::PgPool;
+use ratatoskr_service_runtime::{BoxError, Handler, Incoming, Outcome};
+use ratatoskr_social_contracts::{
+    SocialContractError, SourceUnavailability, queued_report, unavailable_report,
+};
+use sqlx::{PgConnection, PgTransaction};
 use uuid::Uuid;
 
-use ratatoskr_social_contracts::{SourceUnavailability, unavailable_report};
-
-use crate::browser_capture_command::{BrowserCaptureCommand, RejectedCommand};
+use crate::browser_capture_command::{BrowserCaptureCommand, Intake, RejectedCommand};
 use crate::capture_reporting::{ReportAggregate, ReportError, ReportTarget, append_report};
-use crate::{Database, PersistenceError};
 
-const CONSUMER_NAME: &str = "threads_browser_capture";
-
-/// The observable outcome of delivering one broker command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrowserCaptureDelivery {
-    /// The command created or replayed one explicit capture and queued owner work.
-    Accepted {
-        /// The owned explicit-capture record.
-        capture_id: Uuid,
-    },
-    /// The command was refused and its operation got a terminal failure report.
-    Rejected,
-    /// This command delivery was already recorded by the durable inbox.
-    Duplicate,
-}
-
-impl BrowserCaptureDelivery {
-    /// The persisted capture when this was the command's first delivery.
-    #[must_use]
-    pub const fn capture_id(self) -> Option<Uuid> {
-        match self {
-            Self::Accepted { capture_id } => Some(capture_id),
-            Self::Rejected | Self::Duplicate => None,
-        }
-    }
-}
-
-/// A failure while atomically accepting a browser-capture command.
+/// A failure while accepting or refusing a browser-capture command.
 #[derive(Debug, thiserror::Error)]
 pub enum BrowserCaptureInboxError {
-    /// The archive database refused the inbox, capture, or outbox write.
-    #[error(transparent)]
-    Persistence(#[from] PersistenceError),
-    /// The contract-shaped operation report could not be serialized.
-    #[error("the operation progress report could not be serialized")]
-    Serialization(#[from] serde_json::Error),
-    /// The queued report did not satisfy its contract.
+    /// The archive database refused the capture or outbox write.
+    #[error("the capture could not be stored")]
+    Persistence(#[from] sqlx::Error),
+    /// The report did not satisfy its contract.
     #[error("the operation progress report could not be constructed")]
     Contract(#[from] SocialContractError),
 }
@@ -56,144 +25,99 @@ impl From<ReportError> for BrowserCaptureInboxError {
     fn from(error: ReportError) -> Self {
         match error {
             ReportError::Contract(error) => Self::Contract(error),
-            ReportError::Serialization(error) => Self::Serialization(error),
-            ReportError::Persistence(error) => Self::Persistence(PersistenceError::Query(error)),
+            ReportError::Persistence(error) => Self::Persistence(error),
         }
     }
 }
 
-/// Writes the inbox marker, explicit capture, and queued operation report in one transaction.
-#[derive(Debug)]
-pub struct BrowserCaptureInbox<'a> {
-    pool: &'a PgPool,
-}
+/// Handles the capture commands. The inbox row, the capture and the operation report commit in one
+/// transaction, so a redelivery creates neither a second capture nor a second report.
+///
+/// A Threads command that this build refuses (an unmappable permalink, widened provenance) still
+/// names an operation and an owner, so a terminal `Inaccessible` report commits with its inbox row.
+/// Input nobody is waiting on (undecodable, another provider, no owner) gets no report. The bus
+/// delivers neither again.
+#[derive(Debug, Clone, Copy)]
+pub struct BrowserCaptureHandler;
 
-impl<'a> BrowserCaptureInbox<'a> {
-    /// Builds an inbox over the database owned by this bounded context.
-    #[must_use]
-    pub const fn new(database: &'a Database) -> Self {
-        Self {
-            pool: database.pool(),
-        }
-    }
-
-    /// Delivers one already-validated Threads browser-capture command exactly once.
-    ///
-    /// The inbox row, the capture with its original URL/provenance/capture time,
-    /// and a queued operation report commit atomically. A duplicate command ID
-    /// performs no domain write, so broker redelivery cannot create another local
-    /// capture or report.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrowserCaptureInboxError`] without acknowledging the broker
-    /// delivery when any owned write fails.
-    pub async fn deliver(
+impl Handler for BrowserCaptureHandler {
+    async fn handle(
         &self,
-        command: &BrowserCaptureCommand,
-    ) -> Result<BrowserCaptureDelivery, BrowserCaptureInboxError> {
-        let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
-        if !claim_delivery(&mut transaction, command.command_id(), "processed").await? {
-            transaction
-                .commit()
-                .await
-                .map_err(PersistenceError::Query)?;
-            return Ok(BrowserCaptureDelivery::Duplicate);
+        transaction: &mut PgTransaction<'_>,
+        message: &Incoming,
+    ) -> Result<Outcome, BoxError> {
+        match BrowserCaptureCommand::intake(&message.payload) {
+            Intake::Accepted(command) => {
+                accept(transaction, &command).await?;
+                Ok(Outcome::Applied)
+            }
+            Intake::Rejected { command, reason } => {
+                tracing::warn!(%reason, "reporting a refused Threads browser capture command as inaccessible");
+                refuse(transaction, &command).await?;
+                Ok(Outcome::Rejected)
+            }
+            Intake::Invalid(reason) => {
+                tracing::warn!(%reason, "refusing a browser capture command that nobody is waiting on");
+                Ok(Outcome::Rejected)
+            }
         }
-
-        let capture_id = sqlx::query_scalar::<_, Uuid>(
-            "insert into threads_archive.captures \
-             (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
-              saved_authority, client_source, status, note, captured_at, operation_id, command_id, \
-              next_resolution_at) \
-             values ($1, $2, $3, $4, $5, 'browser_extension', 'explicit_user_capture', \
-                     'browser_extension', 'accepted', null, $6, $7, $8, now()) \
-             on conflict (user_ref, idempotency_key) do update set capture_id = threads_archive.captures.capture_id \
-             returning capture_id",
-        )
-        .bind(Uuid::now_v7())
-        .bind(command.user_ref())
-        .bind(command.idempotency_key())
-        .bind(command.canonical_permalink())
-        .bind(command.original_permalink())
-        .bind(command.captured_at())
-        .bind(command.operation_id().0)
-        .bind(command.command_id())
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-
-        crate::library::insert_captured(&mut transaction, capture_id)
-            .await
-            .map_err(PersistenceError::Query)?;
-
-        let target = ReportTarget {
-            owner: command.user_ref(),
-            operation_id: command.operation_id(),
-            command_id: command.command_id(),
-            aggregate: ReportAggregate::Capture(capture_id),
-        };
-        let queued: OperationReported = queued_report(command.operation_id())?;
-        append_report(&mut transaction, &target, &queued).await?;
-
-        transaction
-            .commit()
-            .await
-            .map_err(PersistenceError::Query)?;
-        Ok(BrowserCaptureDelivery::Accepted { capture_id })
-    }
-
-    /// Answers a refused command: the inbox marker and one terminal `Inaccessible` report commit
-    /// together, so the operation is never left waiting and a redelivery reports nothing more.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BrowserCaptureInboxError`] without acknowledging the broker delivery when any
-    /// owned write fails.
-    pub async fn reject(
-        &self,
-        command: &RejectedCommand,
-    ) -> Result<BrowserCaptureDelivery, BrowserCaptureInboxError> {
-        let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
-        if !claim_delivery(&mut transaction, command.command_id(), "rejected").await? {
-            transaction
-                .commit()
-                .await
-                .map_err(PersistenceError::Query)?;
-            return Ok(BrowserCaptureDelivery::Duplicate);
-        }
-        let target = ReportTarget {
-            owner: command.user_ref(),
-            operation_id: command.operation_id(),
-            command_id: command.command_id(),
-            aggregate: ReportAggregate::Operation,
-        };
-        let failed: OperationReported =
-            unavailable_report(command.operation_id(), SourceUnavailability::Inaccessible)?;
-        append_report(&mut transaction, &target, &failed).await?;
-        transaction
-            .commit()
-            .await
-            .map_err(PersistenceError::Query)?;
-        Ok(BrowserCaptureDelivery::Rejected)
     }
 }
 
-/// Records the delivery in the inbox, returning whether this is its first delivery.
-async fn claim_delivery(
-    connection: &mut sqlx::PgConnection,
-    command_id: Uuid,
-    outcome: &str,
-) -> Result<bool, PersistenceError> {
-    let claimed = sqlx::query_scalar::<_, Uuid>(
-        "insert into threads_archive.inbox_events (consumer_name, event_id, consumed_at, handler_outcome) \
-         values ($1, $2, now(), $3) on conflict do nothing returning event_id",
+/// Stores the capture of an accepted command with its original URL, provenance and capture time,
+/// and queues the operation report. Returns the capture, which is an earlier one when the owner
+/// already used the idempotency key.
+///
+/// # Errors
+///
+/// [`BrowserCaptureInboxError`] when a write fails. The caller owns the transaction.
+pub async fn accept(
+    connection: &mut PgConnection,
+    command: &BrowserCaptureCommand,
+) -> Result<Uuid, BrowserCaptureInboxError> {
+    let capture_id = sqlx::query_scalar::<_, Uuid>(
+        "insert into threads_archive.captures \
+         (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
+          saved_authority, client_source, status, note, captured_at, operation_id, command_id, \
+          next_resolution_at) \
+         values ($1, $2, $3, $4, $5, 'browser_extension', 'explicit_user_capture', \
+                 'browser_extension', 'accepted', null, $6, $7, $8, now()) \
+         on conflict (user_ref, idempotency_key) do update set capture_id = threads_archive.captures.capture_id \
+         returning capture_id",
     )
-    .bind(CONSUMER_NAME)
-    .bind(command_id)
-    .bind(outcome)
-    .fetch_optional(connection)
-    .await
-    .map_err(PersistenceError::Query)?;
-    Ok(claimed.is_some())
+    .bind(Uuid::now_v7())
+    .bind(command.user_ref())
+    .bind(command.idempotency_key())
+    .bind(command.canonical_permalink())
+    .bind(command.original_permalink())
+    .bind(command.captured_at())
+    .bind(command.operation_id().0)
+    .bind(command.command_id())
+    .fetch_one(&mut *connection)
+    .await?;
+    crate::library::insert_captured(connection, capture_id).await?;
+    let target = ReportTarget {
+        owner: command.user_ref(),
+        operation_id: command.operation_id(),
+        command_id: command.command_id(),
+        aggregate: ReportAggregate::Capture(capture_id),
+    };
+    append_report(connection, &target, &queued_report(command.operation_id())?).await?;
+    Ok(capture_id)
+}
+
+/// Queues the one terminal report of a refused command, so its operation is never left waiting.
+async fn refuse(
+    connection: &mut PgConnection,
+    command: &RejectedCommand,
+) -> Result<(), BrowserCaptureInboxError> {
+    let target = ReportTarget {
+        owner: command.user_ref(),
+        operation_id: command.operation_id(),
+        command_id: command.command_id(),
+        aggregate: ReportAggregate::Operation,
+    };
+    let failed = unavailable_report(command.operation_id(), SourceUnavailability::Inaccessible)?;
+    append_report(connection, &target, &failed).await?;
+    Ok(())
 }

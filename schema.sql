@@ -596,67 +596,92 @@ comment on table threads_archive.tombstones is
     'Upstream availability over time. Absence of a newer observation never implies deletion.';
 
 -- ---------------------------------------------------------------------------------------------
--- outbox_events
+-- outbox
 -- ---------------------------------------------------------------------------------------------
+--
+-- The columns up to undeliverable_at, their constraints and outbox_unpublished_idx are the
+-- definition of ratatoskr-service-runtime (crates/service-runtime/sql/messaging.sql in
+-- ratatoskr-contracts); crates/threads-archive/tests/messaging_tables.rs compares them. The other
+-- columns, constraints and the second index belong to this service.
 
-create table threads_archive.outbox_events (
-    event_id        uuid        primary key,
-    event_type      text        not null,
-    aggregate_type  text        not null,
-    aggregate_id    uuid        not null,
-    payload         jsonb       not null,
-    correlation_id  uuid,
-    causation_id    uuid,
-    occurred_at     timestamptz not null,
-    published_at    timestamptz,
-    attempt_count   integer     not null default 0,
-    next_attempt_at timestamptz,
-    last_error      text,
-    acknowledged_at timestamptz,
-    ack_outcome     text,
-    resend_count    integer     not null default 0,
-    next_resend_at  timestamptz,
-    constraint outbox_events_ack_outcome_check
+create table threads_archive.outbox (
+    message_id       uuid        primary key,
+    position         bigint      generated always as identity,
+    subject          text        not null,
+    payload          jsonb       not null,
+    enqueued_at      timestamptz not null default clock_timestamp(),
+    attempt_count    integer     not null default 0,
+    next_attempt_at  timestamptz not null default clock_timestamp(),
+    claimed_by       uuid,
+    claimed_until    timestamptz,
+    published_at     timestamptz,
+    stream_sequence  bigint,
+    last_error       text,
+    undeliverable_at timestamptz,
+    acknowledged_at  timestamptz,
+    ack_outcome      text,
+    resend_count     integer     not null default 0,
+
+    constraint outbox_subject_is_a_message_subject
+        check (subject ~ '^(cmd|evt)(\.[a-z][a-z0-9_-]*){2,}\.v[1-9][0-9]*$'),
+    constraint outbox_payload_is_an_object
+        check (jsonb_typeof(payload) = 'object'),
+    constraint outbox_attempt_count_is_not_negative
+        check (attempt_count >= 0),
+    constraint outbox_claim_is_whole
+        check ((claimed_by is null) = (claimed_until is null)),
+    constraint outbox_last_error_is_a_class
+        check (last_error ~ '^[a-z][a-z0-9_]{0,63}$'),
+    constraint outbox_has_one_final_state
+        check (published_at is null or undeliverable_at is null),
+    constraint outbox_subject_is_known
+        check (subject in ('evt.platform.operation.reported.v1',
+                           'evt.social.source.captured.v1',
+                           'evt.social.source.updated.v1',
+                           'evt.social.source.removed.v1')),
+    constraint outbox_ack_outcome_check
         check (ack_outcome in ('applied', 'refused')),
-    constraint outbox_events_aggregate_type_check
-        check (aggregate_type in ('capture', 'operation', 'post', 'account', 'export_run')),
-    constraint outbox_events_event_type_check
-        check (event_type in ('platform.operation.reported.v1', 'social.source.captured.v1',
-                              'social.source.updated.v1', 'social.source.removed.v1'))
+    constraint outbox_resend_count_is_not_negative
+        check (resend_count >= 0),
+    constraint outbox_only_removals_are_acknowledged
+        check (subject = 'evt.social.source.removed.v1'
+               or (acknowledged_at is null and ack_outcome is null and resend_count = 0))
 );
 
-comment on table threads_archive.outbox_events is
-    'Transactional outbox. Rows become at-least-once publications; replay converges. event_type '
-    'is a closed list, one entry per subject the relay publishes to; last_error is a content-free '
-    'failure class. Only social.source.removed.v1 rows use acknowledged_at, ack_outcome, '
-    'resend_count and next_resend_at: Knowledge acknowledges every applied or refused removal, '
-    'and the relay publishes the stored bytes again until it does (XR-021 CONTRACTS.md R5-11).';
+comment on table threads_archive.outbox is
+    'Transactional outbox. Rows become at-least-once publications; replay converges. subject is a '
+    'closed list, one entry per subject the relay publishes to; last_error is a content-free '
+    'failure class. Only evt.social.source.removed.v1 rows use acknowledged_at, ack_outcome and '
+    'resend_count: Knowledge acknowledges every applied or refused removal, and the service sets '
+    'published_at back to null until it does, so the relay publishes the stored bytes again '
+    '(XR-021 CONTRACTS.md R5-11).';
 
-create index outbox_events_unpublished_idx
-    on threads_archive.outbox_events (next_attempt_at)
-    where published_at is null;
+create index outbox_unpublished_idx on threads_archive.outbox (position)
+    where published_at is null and undeliverable_at is null;
 
-create index outbox_events_resend_idx
-    on threads_archive.outbox_events (next_resend_at)
-    where published_at is not null and acknowledged_at is null
-      and event_type = 'social.source.removed.v1';
+create index outbox_unacknowledged_idx on threads_archive.outbox (published_at)
+    where acknowledged_at is null and subject = 'evt.social.source.removed.v1';
 
 -- ---------------------------------------------------------------------------------------------
--- inbox_events
+-- inbox
 -- ---------------------------------------------------------------------------------------------
 
-create table threads_archive.inbox_events (
-    consumer_name  text        not null,
-    event_id       uuid        not null,
-    consumed_at    timestamptz not null,
-    handler_outcome text       not null,
-    constraint inbox_events_consumer_name_event_id_pkey primary key (consumer_name, event_id),
-    constraint inbox_events_handler_outcome_check
-        check (handler_outcome in ('processed', 'rejected', 'skipped', 'locally_removed'))
+create table threads_archive.inbox (
+    consumer    text        not null,
+    message_id  uuid        not null,
+    subject     text        not null,
+    outcome     text        not null,
+    consumed_at timestamptz not null default clock_timestamp(),
+
+    constraint inbox_message_is_consumed_once
+        primary key (consumer, message_id),
+    constraint inbox_outcome_is_known
+        check (outcome in ('applied', 'skipped', 'rejected'))
 );
 
-comment on table threads_archive.inbox_events is
-    'Consumer inbox deduplication under at-least-once delivery.';
+comment on table threads_archive.inbox is
+    'Consumer inbox deduplication under at-least-once delivery, as ratatoskr-service-runtime '
+    'defines it. Rows older than 8 days are deleted.';
 
 -- ---------------------------------------------------------------------------------------------
 -- item-9 lifecycle operations

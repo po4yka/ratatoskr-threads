@@ -167,9 +167,11 @@ attacks and their controls are in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 - Use the contract types of `ratatoskr-contracts`, the transactional outbox, inbox deduplication and
   correlation and causation IDs.
 - Send a linked article to Extractor. Do not fetch it here.
-- `NatsConnection` in `crates/threads-archive/src/nats.rs` opens the broker connection, because the
+- `connect` in `crates/threads-archive/src/nats.rs` opens the broker connection, because the
   broker ACL allows only the inbox prefix that it sets. `deploy/nats/identity.conf` is a copy of the
   stanza that `ratatoskr-platform` owns, so change the two together.
+- The relay, the inbox, the consumers and the supervision come from `ratatoskr-service-runtime`. Its two
+  tables in `schema.sql` are a copy, and `messaging_tables.rs` compares them with the pinned crate.
 
 The service consumes `social.capture.requested.v1` and `knowledge.deletion.acknowledged.v1`. It
 publishes `platform.operation.reported.v1`, `social.source.captured.v1`, `social.source.updated.v1`

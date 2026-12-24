@@ -25,9 +25,7 @@ use uuid::Uuid;
 
 use ratatoskr_threads_archive::Database;
 use ratatoskr_threads_archive::browser_capture_command::{BrowserCaptureCommand, Intake};
-use ratatoskr_threads_archive::browser_capture_inbox::{
-    BrowserCaptureDelivery, BrowserCaptureInbox,
-};
+use ratatoskr_threads_archive::browser_capture_inbox::accept;
 use ratatoskr_threads_archive::capture::{CaptureStore, UnavailabilityObservation};
 use ratatoskr_threads_archive::data_export::{DataExportStore, ExportReceipt, ReceiptOutcome};
 use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
@@ -101,14 +99,17 @@ impl Archive {
             Intake::Accepted(command) => command,
             other => panic!("the synthetic command is refused: {other:?}"),
         };
-        match BrowserCaptureInbox::new(self.database())
-            .deliver(&command)
+        let mut transaction = self
+            .database()
+            .pool()
+            .begin()
             .await
-            .expect("the capture is accepted")
-        {
-            BrowserCaptureDelivery::Accepted { capture_id } => capture_id,
-            other => panic!("the capture is not new: {other:?}"),
-        }
+            .expect("a transaction begins");
+        let capture_id = accept(&mut transaction, &command)
+            .await
+            .expect("the capture is accepted");
+        transaction.commit().await.expect("the capture commits");
+        capture_id
     }
 
     async fn resolve(&self, capture_id: Uuid, code: &str) {
@@ -276,9 +277,9 @@ async fn published(database: &Database, owner: Uuid) -> Vec<Value> {
     sqlx::query_scalar(
         "select distinct on (aggregate) source from ( \
            select payload ->> 'aggregate_id' as aggregate, payload #> '{payload,source}' as source, \
-                  event_id from threads_archive.outbox_events \
-           where event_type like 'social.source.%' and payload ->> 'tenant_id' = $1) fact \
-         where source is not null order by aggregate, event_id desc",
+                  position from threads_archive.outbox \
+           where subject like 'evt.social.source.%' and payload ->> 'tenant_id' = $1) fact \
+         where source is not null order by aggregate, position desc",
     )
     .bind(format!("user:{owner}"))
     .fetch_all(database.pool())
@@ -663,8 +664,8 @@ async fn a_deleted_capture_leaves_the_list_unless_something_else_holds_the_post(
     assert_eq!(post["text"], "kept");
     assert_eq!(listed["acquisition"]["method"], "data_export");
     let removed: Vec<String> = sqlx::query_scalar(
-        "select payload #>> '{payload,social_source_id}' from threads_archive.outbox_events \
-         where event_type = 'social.source.removed.v1'",
+        "select payload #>> '{payload,social_source_id}' from threads_archive.outbox \
+         where subject = 'evt.social.source.removed.v1'",
     )
     .fetch_all(database.pool())
     .await

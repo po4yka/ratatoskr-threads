@@ -12,9 +12,9 @@ and how each Platform operation gets exactly one terminal report.
 
 | Delivery | Result |
 |---|---|
-| A Threads command with a known owner and operation that this service cannot map: a permalink outside the Threads policy, wider acquisition or authority, an unusable capture time or idempotency digest | One transaction writes the inbox marker `rejected` and one `failed` report `social.source.unavailable`, not retryable, owned by the command's tenant and caused by the command. The delivery is acknowledged after the commit. No capture exists, and a redelivery adds nothing. |
+| A Threads command with a known owner and operation that this service cannot map: a permalink outside the Threads policy, wider acquisition or authority, an unusable capture time or idempotency digest | One transaction writes the inbox marker `rejected` and one `failed` report `social.source.unavailable`, not retryable, owned by the command's tenant and caused by the command. The delivery is terminated after the commit. No capture exists, and a redelivery adds nothing. |
 | A payload that does not decode as a Threads capture command, a command of another provider, or a Threads command without a tenant | Terminated at the broker, with no report and no capture |
-| The inbox transaction fails | Negative acknowledgement with a 2-second delay. The worker keeps running, and the command completes on redelivery. |
+| The inbox transaction fails | Negative acknowledgement with a 2-second delay. The consumer keeps running, and the command completes on redelivery. |
 
 ## Failure classes
 

@@ -1,9 +1,13 @@
 //! Privacy-safe storage for Knowledge completion linkage facts.
 
-use crate::{Database, PersistenceError};
+use crate::{Database, PersistenceError, outbox};
 use chrono::{DateTime, Utc};
+use ratatoskr_event_envelope::EventPayload as _;
 use ratatoskr_social_contracts::SocialSourceAnalysisCompleted;
 use uuid::Uuid;
+
+/// The name of this consumer in the inbox.
+const CONSUMER: &str = "threads-social-source-knowledge";
 
 /// The observable outcome of attempting to link a Knowledge completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,17 +57,17 @@ impl<'a> KnowledgeCompletionStore<'a> {
             .begin()
             .await
             .map_err(PersistenceError::Query)?;
-        let accepted: Option<Uuid> = sqlx::query_scalar(
-            "insert into threads_archive.inbox_events \
-             (consumer_name, event_id, consumed_at, handler_outcome) \
-             values ('threads-social-source-knowledge', $1, now(), 'processed') \
-             on conflict (consumer_name, event_id) do nothing returning event_id",
-        )
-        .bind(event_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-        if accepted.is_none() {
+        let first = outbox::inbox()
+            .map_err(PersistenceError::Query)?
+            .record(
+                &mut transaction,
+                CONSUMER,
+                event_id,
+                &format!("evt.{}", SocialSourceAnalysisCompleted::EVENT_TYPE),
+            )
+            .await
+            .map_err(PersistenceError::Query)?;
+        if !first {
             transaction
                 .commit()
                 .await
@@ -99,14 +103,7 @@ impl<'a> KnowledgeCompletionStore<'a> {
         .await
         .map_err(PersistenceError::Query)?;
         if matches.is_none() {
-            sqlx::query(
-                "update threads_archive.inbox_events set handler_outcome = 'rejected' \
-                 where consumer_name = 'threads-social-source-knowledge' and event_id = $1",
-            )
-            .bind(event_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(PersistenceError::Query)?;
+            set_outcome(&mut transaction, event_id, "rejected").await?;
             transaction
                 .commit()
                 .await
@@ -153,14 +150,25 @@ async fn reject_locally_removed(
     .await
     .map_err(PersistenceError::Query)?;
     if locally_removed {
-        sqlx::query(
-            "update threads_archive.inbox_events set handler_outcome = 'locally_removed' \
-             where consumer_name = 'threads-social-source-knowledge' and event_id = $1",
-        )
-        .bind(event_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
+        set_outcome(transaction, event_id, "skipped").await?;
     }
     Ok(locally_removed)
+}
+
+/// Replaces the outcome `applied` that the inbox row of `event_id` starts with.
+async fn set_outcome(
+    connection: &mut sqlx::PgConnection,
+    event_id: Uuid,
+    outcome: &str,
+) -> Result<(), PersistenceError> {
+    sqlx::query(
+        "update threads_archive.inbox set outcome = $3 where consumer = $1 and message_id = $2",
+    )
+    .bind(CONSUMER)
+    .bind(event_id)
+    .bind(outcome)
+    .execute(connection)
+    .await
+    .map_err(PersistenceError::Query)?;
+    Ok(())
 }

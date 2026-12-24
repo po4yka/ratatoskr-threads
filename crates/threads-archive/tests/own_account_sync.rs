@@ -281,7 +281,7 @@ async fn official_observation_atomically_swaps_a_captured_post_authority() {
     .await
     .expect("capture link reads");
     let event_count: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.outbox_events where aggregate_type = 'capture'",
+        "select count(*) from threads_archive.outbox where payload ->> 'correlation_id' like 'capture:%'",
     )
     .fetch_one(test.database.pool())
     .await
@@ -350,7 +350,7 @@ async fn an_official_observation_gives_another_user_no_text() {
         .expect("official observation stores");
 
     let texts: Vec<Option<String>> = sqlx::query_scalar(
-        "select payload #>> '{payload,source,text}' from threads_archive.outbox_events",
+        "select payload #>> '{payload,source,text}' from threads_archive.outbox",
     )
     .fetch_all(test.database.pool())
     .await
@@ -383,7 +383,7 @@ async fn official_reply_publishes_its_parent_relation_with_official_provenance()
     .await
     .expect("reply relation stores");
     let fact: serde_json::Value = sqlx::query_scalar(
-        "select payload from threads_archive.outbox_events where aggregate_type = 'post'",
+        "select payload from threads_archive.outbox where payload ->> 'correlation_id' like 'post:%'",
     )
     .fetch_one(test.database.pool())
     .await

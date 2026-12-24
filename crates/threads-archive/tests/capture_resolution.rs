@@ -4,7 +4,7 @@ mod common;
 
 use chrono::{DateTime, Duration, Utc};
 use ratatoskr_threads_archive::browser_capture_command::BrowserCaptureCommand;
-use ratatoskr_threads_archive::browser_capture_inbox::BrowserCaptureInbox;
+use ratatoskr_threads_archive::browser_capture_inbox::accept;
 use ratatoskr_threads_archive::capture_resolution::{CaptureResolver, ResolverPolicy};
 use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
 use ratatoskr_threads_archive::public_resolution::{
@@ -47,6 +47,25 @@ impl Harness {
     }
 }
 
+/// Stores the capture of `command` as the consumer does, and returns it.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a failed write is the failure"
+)]
+async fn accepted(database: &TestDatabase, command: &BrowserCaptureCommand) -> Uuid {
+    let mut transaction = database
+        .database
+        .pool()
+        .begin()
+        .await
+        .expect("a transaction begins");
+    let capture_id = accept(&mut transaction, command)
+        .await
+        .expect("the command persists");
+    transaction.commit().await.expect("the capture commits");
+    capture_id
+}
+
 /// A delivered capture waiting to be resolved, with a fake endpoint answering `replies`.
 #[expect(
     clippy::expect_used,
@@ -59,12 +78,7 @@ async fn harness(replies: Vec<FakeReply>) -> Harness {
         .expect("the fake endpoint binds");
     let command = BrowserCaptureCommand::parse(&threads_command(Uuid::now_v7()))
         .expect("the Threads command is accepted");
-    let capture_id = BrowserCaptureInbox::new(&database.database)
-        .deliver(&command)
-        .await
-        .expect("the command persists")
-        .capture_id()
-        .expect("the first delivery is accepted");
+    let capture_id = accepted(&database, &command).await;
     let raw_root = std::env::temp_dir().join(format!("ratatoskr-threads-raw-{}", Uuid::now_v7()));
     let resolver = CaptureResolver::new(
         database.database.clone(),
@@ -89,8 +103,8 @@ async fn harness(replies: Vec<FakeReply>) -> Harness {
 #[expect(clippy::expect_used, reason = "test helper: an unanswered query fails")]
 async fn reports(pool: &PgPool) -> Vec<serde_json::Value> {
     sqlx::query_scalar(
-        "select payload from threads_archive.outbox_events \
-         where event_type = 'platform.operation.reported.v1' order by occurred_at, event_id",
+        "select payload from threads_archive.outbox \
+         where subject = 'evt.platform.operation.reported.v1' order by position",
     )
     .fetch_all(pool)
     .await
@@ -160,8 +174,8 @@ async fn a_public_post_is_preserved_and_reported_exactly_once() {
     assert!(reported.is_some(), "the terminal report sets the guard");
 
     let facts: Vec<serde_json::Value> = sqlx::query_scalar(
-        "select payload from threads_archive.outbox_events \
-         where event_type = 'social.source.captured.v1'",
+        "select payload from threads_archive.outbox \
+         where subject = 'evt.social.source.captured.v1'",
     )
     .fetch_all(pool)
     .await
@@ -236,8 +250,8 @@ async fn a_deleted_post_is_tombstoned_and_reported_as_deleted() {
     assert_eq!(
         scalar_count(
             pool,
-            "select count(*) from threads_archive.outbox_events \
-             where event_type = 'social.source.captured.v1'"
+            "select count(*) from threads_archive.outbox \
+             where subject = 'evt.social.source.captured.v1'"
         )
         .await,
         0,

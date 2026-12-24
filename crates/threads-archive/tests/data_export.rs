@@ -348,11 +348,10 @@ async fn received_export_reconciles_once_and_preserves_unknown_sections_with_a_r
     .fetch_one(database.database.pool())
     .await
     .expect("export provenance count");
-    let outbox_count: i64 =
-        sqlx::query_scalar("select count(*) from threads_archive.outbox_events")
-            .fetch_one(database.database.pool())
-            .await
-            .expect("Data Export source facts count");
+    let outbox_count: i64 = sqlx::query_scalar("select count(*) from threads_archive.outbox")
+        .fetch_one(database.database.pool())
+        .await
+        .expect("Data Export source facts count");
     assert_eq!((post_count, relation_count, unknown_count), (2, 1, 1));
     assert_eq!(unknown_raw_count, 1);
     assert_eq!(export_provenance_count, 2);

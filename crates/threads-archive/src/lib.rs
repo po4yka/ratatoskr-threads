@@ -39,12 +39,12 @@ pub mod knowledge;
 pub mod library;
 /// Explicit policy for provider-media metadata, byte archival, and retention.
 pub mod media_retention;
-/// Provider-specific JetStream command consumption and transactional-outbox publication.
+/// The bus connection, its durables and the supervised tasks that use them.
 pub mod nats;
 /// Official Threads OAuth credentials and account capability discovery.
 pub mod oauth;
-/// The outbox pump: fresh rows first, then unacknowledged removals published again.
-pub mod outbox_relay;
+/// The outbox and the inbox on `ratatoskr-service-runtime`, and the upkeep of the outbox.
+pub mod outbox;
 pub mod permalink;
 /// Closed owned-data inventory and owner privacy-deletion classifications.
 pub mod privacy_deletion;

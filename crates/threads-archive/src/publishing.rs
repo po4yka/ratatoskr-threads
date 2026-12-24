@@ -16,7 +16,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::library;
+use crate::{library, outbox};
 
 const PLATFORM: &str = "threads";
 const PRODUCER: &str = "ratatoskr-threads";
@@ -146,8 +146,6 @@ pub(crate) async fn append_removal(
     owner: Uuid,
     social_source_id: Uuid,
     operation_id: Uuid,
-    aggregate_type: &'static str,
-    aggregate_id: Uuid,
 ) -> Result<(), PublishError> {
     let payload = SocialSourceRemoved {
         social_source_id: SocialSourceId::parse(&social_source_id.to_string())
@@ -175,23 +173,7 @@ pub(crate) async fn append_removal(
     envelope
         .set_payload(&payload)
         .map_err(|error| violation(operation_id, error))?;
-    let rendered = envelope
-        .to_canonical_json()
-        .map_err(|error| violation(operation_id, error))?;
-    let envelope: serde_json::Value = serde_json::from_str(&rendered)?;
-    sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, correlation_id, \
-          causation_id, occurred_at) values ($1, $2, $3, $4, $5, $6, null, now())",
-    )
-    .bind(event_id)
-    .bind(SocialSourceRemoved::EVENT_TYPE)
-    .bind(aggregate_type)
-    .bind(aggregate_id)
-    .bind(envelope)
-    .bind(operation_id)
-    .execute(connection)
-    .await?;
+    outbox::enqueue(connection, &envelope).await?;
     Ok(())
 }
 
@@ -220,34 +202,28 @@ async fn append_origin_fact(
 
     let event_id = Uuid::now_v7();
     let owner = snapshot.owner.user_id().0.to_string();
-    let (event_type, envelope) = if previous_digest.is_some() {
-        (
-            SocialSourceUpdated::EVENT_TYPE,
-            envelope_value(
-                event_id,
-                &SocialSourceUpdated {
-                    source: snapshot,
-                    extensions: Extensions::default(),
-                },
-                &source_id,
-                &owner,
-                &origin,
-            )?,
-        )
+    let envelope = if previous_digest.is_some() {
+        fact_envelope(
+            event_id,
+            &SocialSourceUpdated {
+                source: snapshot,
+                extensions: Extensions::default(),
+            },
+            &source_id,
+            &owner,
+            &origin,
+        )?
     } else {
-        (
-            SocialSourceCaptured::EVENT_TYPE,
-            envelope_value(
-                event_id,
-                &SocialSourceCaptured {
-                    source: snapshot,
-                    extensions: Extensions::default(),
-                },
-                &source_id,
-                &owner,
-                &origin,
-            )?,
-        )
+        fact_envelope(
+            event_id,
+            &SocialSourceCaptured {
+                source: snapshot,
+                extensions: Extensions::default(),
+            },
+            &source_id,
+            &owner,
+            &origin,
+        )?
     };
     sqlx::query(
         "insert into threads_archive.social_source_revisions \
@@ -264,34 +240,17 @@ async fn append_origin_fact(
     .bind(snapshot_value)
     .execute(&mut *connection)
     .await?;
-    let aggregate_type = if origin.capture_id.is_some() {
-        "capture"
-    } else {
-        "post"
-    };
-    sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, correlation_id, causation_id, occurred_at) \
-         values ($1, $2, $3, $4, $5, $6, null, now())",
-    )
-    .bind(event_id)
-    .bind(event_type)
-    .bind(aggregate_type)
-    .bind(origin.operation_id)
-    .bind(envelope)
-    .bind(origin.operation_id)
-    .execute(&mut *connection)
-    .await?;
+    outbox::enqueue(connection, &envelope).await?;
     Ok(())
 }
 
-fn envelope_value<P>(
+fn fact_envelope<P>(
     event_id: Uuid,
     payload: &P,
     source_id: &str,
     owner: &str,
     origin: &SourceOrigin,
-) -> Result<serde_json::Value, PublishError>
+) -> Result<EventEnvelope, PublishError>
 where
     P: EventPayload + serde::Serialize + Sync,
 {
@@ -315,10 +274,7 @@ where
     envelope
         .set_payload(payload)
         .map_err(|error| violation(origin.operation_id, error))?;
-    let rendered = envelope
-        .to_canonical_json()
-        .map_err(|error| violation(origin.operation_id, error))?;
-    Ok(serde_json::from_str(&rendered)?)
+    Ok(envelope)
 }
 
 async fn build_snapshot(

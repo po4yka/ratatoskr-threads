@@ -1,13 +1,14 @@
 //! Real broker and database proof for the Threads browser-capture consumer.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
+use ratatoskr_service_runtime::ComponentState;
 use ratatoskr_social_contracts::SocialCaptureProvider;
-use ratatoskr_threads_archive::Database;
 use ratatoskr_threads_archive::capture_resolution::{CaptureResolver, ResolverPolicy};
 use ratatoskr_threads_archive::nats::{
-    self, COMMAND_STREAM, COMMAND_SUBJECT, CONSUMER_NAME, NatsConnection,
+    self, ACKS_DURABLE, ACKS_SUBJECT, COMMAND_STREAM, COMMAND_SUBJECT, CONSUMER_NAME,
 };
 use ratatoskr_threads_archive::public_resolution::{ApprovedOembedClient, RawObjectStore};
 use ratatoskr_threads_archive::removal_acknowledgement::ResendPolicy;
@@ -16,20 +17,25 @@ use ratatoskr_threads_archive::test_support::{TestDatabase, nats_url};
 use uuid::Uuid;
 
 mod common;
+mod worker;
 
 use common::{PERMALINK, command_with, threads_command};
+use worker::Worker;
 
 /// Every test here runs the real worker against the one durable consumer of the shared broker, so
 /// two of them at once would steal each other's commands.
 static BROKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The worker as the service runs it, with the deployed resend defaults.
-async fn run_bus(
-    connection: NatsConnection,
-    database: Database,
-    stop: impl std::future::Future<Output = ()> + Send,
-) -> Result<(), nats::NatsError> {
-    nats::run(&connection, &database, ResendPolicy::default(), stop).await
+/// The bus tasks as the service runs them, with the deployed resend defaults.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a worker that cannot start is the failure"
+)]
+async fn start_worker(database: &TestDatabase) -> Worker {
+    let client = nats::connect(&nats_url(), None)
+        .await
+        .expect("the service role connects");
+    Worker::start(&client, &database.database, ResendPolicy::default())
 }
 
 #[expect(
@@ -47,7 +53,7 @@ async fn provision(
         })
         .await
         .expect("the command stream exists");
-    let _events = context
+    let events = context
         .get_or_create_stream(async_nats::jetstream::stream::Config {
             name: "ratatoskr_events".to_owned(),
             subjects: vec!["evt.>".to_owned()],
@@ -55,6 +61,17 @@ async fn provision(
         })
         .await
         .expect("the event stream exists");
+    let _acknowledgements = events
+        .get_or_create_consumer(
+            ACKS_DURABLE,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(ACKS_DURABLE.to_owned()),
+                filter_subject: ACKS_SUBJECT.to_owned(),
+                ..async_nats::jetstream::consumer::pull::Config::default()
+            },
+        )
+        .await
+        .expect("the preprovisioned acknowledgement consumer exists");
     let _consumer = commands
         .get_or_create_consumer(
             CONSUMER_NAME,
@@ -82,21 +99,7 @@ async fn durable_threads_subject_commits_then_reports_and_acknowledges() {
         .subscribe("evt.platform.operation.reported.v1")
         .await
         .expect("subscribing before command publication");
-    let connection = NatsConnection::connect(&nats_url())
-        .await
-        .expect("the service role connects");
-    nats::ensure_command_consumer(&connection)
-        .await
-        .expect("the service role opens only its preprovisioned consumer");
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let worker_database = database.database.clone();
-    let worker_connection = connection.clone();
-    let worker = tokio::spawn(async move {
-        run_bus(worker_connection, worker_database, async move {
-            let _ignored = stop_rx.await;
-        })
-        .await
-    });
+    let worker = start_worker(&database).await;
 
     let command = threads_command(Uuid::now_v7());
     let published = context
@@ -125,7 +128,7 @@ async fn durable_threads_subject_commits_then_reports_and_acknowledges() {
         .fetch_one(database.database.pool())
         .await
         .expect("the capture transaction committed before the report");
-    let inbox: i64 = sqlx::query_scalar("select count(*) from threads_archive.inbox_events")
+    let inbox: i64 = sqlx::query_scalar("select count(*) from threads_archive.inbox")
         .fetch_one(database.database.pool())
         .await
         .expect("the inbox transaction committed before acknowledgement");
@@ -149,12 +152,7 @@ async fn durable_threads_subject_commits_then_reports_and_acknowledges() {
     assert_eq!(pending, 0, "the durable command was acknowledged");
     assert_eq!(ack_pending, 0, "no unacknowledged command remains");
 
-    stop_tx.send(()).expect("stopping the worker");
-    tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .expect("the worker stops")
-        .expect("the worker task joins")
-        .expect("the worker exits cleanly");
+    worker.stop().await;
     database
         .cleanup()
         .await
@@ -167,23 +165,14 @@ async fn durable_threads_subject_commits_then_reports_and_acknowledges() {
     clippy::expect_used,
     reason = "fixture helper: an unanswered insert is the failure"
 )]
-async fn insert_outbox_row(
-    pool: &sqlx::PgPool,
-    event_type: &str,
-    payload: serde_json::Value,
-    age_seconds: i32,
-) -> Uuid {
+async fn insert_outbox_row(pool: &sqlx::PgPool, subject: &str, payload: serde_json::Value) -> Uuid {
     let event_id = Uuid::now_v7();
     sqlx::query(
-        "insert into threads_archive.outbox_events \
-         (event_id, event_type, aggregate_type, aggregate_id, payload, occurred_at) \
-         values ($1, $2, 'capture', $3, $4, now() - ($5::int * interval '1 second'))",
+        "insert into threads_archive.outbox (message_id, subject, payload) values ($1, $2, $3)",
     )
     .bind(event_id)
-    .bind(event_type)
-    .bind(Uuid::now_v7())
+    .bind(subject)
     .bind(payload)
-    .bind(age_seconds)
     .execute(pool)
     .await
     .expect("the outbox row inserts");
@@ -242,30 +231,18 @@ async fn removal_row_is_published_and_later_rows_are_not_blocked() {
     let pool = database.database.pool();
     let removed = insert_outbox_row(
         pool,
-        "social.source.removed.v1",
+        "evt.social.source.removed.v1",
         serde_json::json!({"marker": "removed"}),
-        2,
     )
     .await;
     let captured = insert_outbox_row(
         pool,
-        "social.source.captured.v1",
+        "evt.social.source.captured.v1",
         serde_json::json!({"marker": "captured"}),
-        1,
     )
     .await;
 
-    let connection = NatsConnection::connect(&nats_url())
-        .await
-        .expect("the service role connects");
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let worker_database = database.database.clone();
-    let worker = tokio::spawn(async move {
-        run_bus(connection, worker_database, async move {
-            let _ignored = stop_rx.await;
-        })
-        .await
-    });
+    let worker = start_worker(&database).await;
 
     let seen = wait_for_messages(&mut facts, &[removed, captured]).await;
     assert_eq!(
@@ -278,7 +255,7 @@ async fn removal_row_is_published_and_later_rows_are_not_blocked() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let unpublished = loop {
         let count: i64 = sqlx::query_scalar(
-            "select count(*) from threads_archive.outbox_events where published_at is null",
+            "select count(*) from threads_archive.outbox where published_at is null",
         )
         .fetch_one(pool)
         .await
@@ -293,12 +270,7 @@ async fn removal_row_is_published_and_later_rows_are_not_blocked() {
         "both rows are marked published after PubAck"
     );
 
-    stop_tx.send(()).expect("stopping the worker");
-    tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .expect("the worker stops")
-        .expect("the worker task joins")
-        .expect("the worker exits cleanly");
+    worker.stop().await;
     database
         .cleanup()
         .await
@@ -306,7 +278,7 @@ async fn removal_row_is_published_and_later_rows_are_not_blocked() {
 }
 
 #[tokio::test]
-async fn failing_head_row_backs_off_and_later_rows_still_publish() {
+async fn a_message_the_broker_cannot_take_does_not_hold_the_later_ones() {
     let _broker = BROKER.lock().await;
     let database = TestDatabase::create().await.expect("a test database");
     let client = async_nats::connect(nats_url())
@@ -324,59 +296,37 @@ async fn failing_head_row_backs_off_and_later_rows_still_publish() {
     let pool = database.database.pool();
     let poison = insert_outbox_row(
         pool,
-        "social.source.captured.v1",
+        "evt.social.source.captured.v1",
         serde_json::json!({"marker": "x".repeat(2 * 1024 * 1024)}),
-        2,
     )
     .await;
     let healthy = insert_outbox_row(
         pool,
-        "social.source.updated.v1",
+        "evt.social.source.updated.v1",
         serde_json::json!({"marker": "healthy"}),
-        1,
     )
     .await;
 
-    let connection = NatsConnection::connect(&nats_url())
-        .await
-        .expect("the service role connects");
-    let worker_database = database.database.clone();
-    let worker =
-        tokio::spawn(
-            async move { run_bus(connection, worker_database, std::future::pending()).await },
-        );
-
+    let worker = start_worker(&database).await;
     let seen = wait_for_messages(&mut facts, &[healthy]).await;
     assert_eq!(
         seen,
         vec![healthy],
         "the row behind the failing one publishes"
     );
-    let outcome = tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .expect("a failed publication stops the worker rather than being swallowed")
-        .expect("the worker task joins");
-    assert!(
-        outcome.is_err(),
-        "the worker surfaces the failed publication after the pass"
-    );
 
-    let (attempts, last_error, delayed, published): (i32, Option<String>, bool, bool) =
-        sqlx::query_as(
-            "select attempt_count, last_error, next_attempt_at > now(), published_at is not null \
-             from threads_archive.outbox_events where event_id = $1",
-        )
-        .bind(poison)
-        .fetch_one(pool)
-        .await
-        .expect("the failing row is still stored");
-    assert_eq!(attempts, 1, "the failure is counted");
-    assert_eq!(last_error.as_deref(), Some("publish_failed"));
-    assert!(
-        delayed,
-        "the failing row backs off instead of retrying immediately"
-    );
+    let (last_error, undeliverable, published): (Option<String>, bool, bool) = sqlx::query_as(
+        "select last_error, undeliverable_at is not null, published_at is not null \
+         from threads_archive.outbox where message_id = $1",
+    )
+    .bind(poison)
+    .fetch_one(pool)
+    .await
+    .expect("the failing row is still stored");
+    assert!(last_error.is_some(), "the class of the failure is stored");
+    assert!(undeliverable, "a retry cannot make the message smaller");
     assert!(!published, "a failed publication is never marked published");
+    worker.stop().await;
 
     database
         .cleanup()
@@ -410,79 +360,27 @@ async fn next_matching(
     }
 }
 
-/// The relay and the capture resolver running side by side, as the service runs them.
-struct Pipeline {
-    stop_bus: tokio::sync::oneshot::Sender<()>,
-    stop_resolver: tokio::sync::oneshot::Sender<()>,
-    bus: tokio::task::JoinHandle<Result<(), nats::NatsError>>,
-    resolution: tokio::task::JoinHandle<
-        Result<(), ratatoskr_threads_archive::capture_resolution::ResolverError>,
-    >,
-}
-
-impl Pipeline {
-    #[expect(
-        clippy::expect_used,
-        reason = "test helper: a pipeline that cannot start is the failure"
-    )]
-    async fn start(database: &TestDatabase, fake: &FakeOembed) -> Self {
-        let connection = NatsConnection::connect(&nats_url())
-            .await
-            .expect("the service role connects");
-        let raw_root =
-            std::env::temp_dir().join(format!("ratatoskr-threads-raw-{}", Uuid::now_v7()));
-        let resolver = CaptureResolver::new(
-            database.database.clone(),
-            ApprovedOembedClient::for_loopback_test(&fake.endpoint()).expect("a loopback endpoint"),
-            RawObjectStore::new(raw_root),
-            ResolverPolicy {
-                max_attempts: 5,
-                batch_size: 8,
-                poll_interval: Duration::from_millis(20),
-            },
-        );
-        let (stop_bus, bus_stopped) = tokio::sync::oneshot::channel::<()>();
-        let (stop_resolver, resolver_stopped) = tokio::sync::oneshot::channel::<()>();
-        let bus_database = database.database.clone();
-        let bus = tokio::spawn(async move {
-            run_bus(connection, bus_database, async move {
-                let _ignored = bus_stopped.await;
-            })
-            .await
-        });
-        let resolution = tokio::spawn(async move {
-            resolver
-                .run(async move {
-                    let _ignored = resolver_stopped.await;
-                })
-                .await
-        });
-        Self {
-            stop_bus,
-            stop_resolver,
-            bus,
-            resolution,
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test helper: a worker that fails to stop cleanly is the failure"
-    )]
-    async fn stop(self) {
-        self.stop_bus.send(()).expect("stopping the relay");
-        self.stop_resolver.send(()).expect("stopping the resolver");
-        tokio::time::timeout(Duration::from_secs(5), self.bus)
-            .await
-            .expect("the relay stops")
-            .expect("the relay task joins")
-            .expect("the relay exits cleanly");
-        tokio::time::timeout(Duration::from_secs(5), self.resolution)
-            .await
-            .expect("the resolver stops")
-            .expect("the resolver task joins")
-            .expect("the resolver exits cleanly");
-    }
+/// Adds the capture resolver to `worker`, as the service runs it beside the bus tasks.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a resolver that cannot start is the failure"
+)]
+fn spawn_resolver(worker: &mut Worker, database: &TestDatabase, fake: &FakeOembed) {
+    let raw_root = std::env::temp_dir().join(format!("ratatoskr-threads-raw-{}", Uuid::now_v7()));
+    let resolver = Arc::new(CaptureResolver::new(
+        database.database.clone(),
+        ApprovedOembedClient::for_loopback_test(&fake.endpoint()).expect("a loopback endpoint"),
+        RawObjectStore::new(raw_root),
+        ResolverPolicy {
+            max_attempts: 5,
+            batch_size: 8,
+            poll_interval: Duration::from_millis(20),
+        },
+    ));
+    worker.tasks.spawn("resolver", move |attempt| {
+        let resolver = Arc::clone(&resolver);
+        async move { resolver.run(attempt).await }
+    });
 }
 
 #[tokio::test]
@@ -506,7 +404,8 @@ async fn command_to_terminal_report_and_source_fact() {
     let fake = FakeOembed::start(PERMALINK, vec![FakeReply::Oembed])
         .await
         .expect("the fake oEmbed endpoint binds");
-    let pipeline = Pipeline::start(&database, &fake).await;
+    let mut worker = start_worker(&database).await;
+    spawn_resolver(&mut worker, &database, &fake);
 
     let command = threads_command(Uuid::now_v7());
     let operation = command
@@ -562,7 +461,7 @@ async fn command_to_terminal_report_and_source_fact() {
     );
     assert_eq!(fake.requests(), 1);
 
-    pipeline.stop().await;
+    worker.stop().await;
     database
         .cleanup()
         .await
@@ -571,46 +470,6 @@ async fn command_to_terminal_report_and_source_fact() {
 
 /// A permalink the contract accepts (any `https` link) that Threads cannot map to a post.
 const UNSUPPORTED_PERMALINK: &str = "https://example.com/@author/post/AbCd1";
-
-/// Starts only the bus worker, the way the service runs it beside the resolver.
-struct BusWorker {
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Result<(), nats::NatsError>>,
-}
-
-impl BusWorker {
-    #[expect(
-        clippy::expect_used,
-        reason = "test helper: a worker that cannot start is the failure"
-    )]
-    async fn start(database: &TestDatabase) -> Self {
-        let connection = NatsConnection::connect(&nats_url())
-            .await
-            .expect("the service role connects");
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let worker_database = database.database.clone();
-        let task = tokio::spawn(async move {
-            run_bus(connection, worker_database, async move {
-                let _ignored = stopped.await;
-            })
-            .await
-        });
-        Self { stop, task }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "test helper: a worker that fails to stop cleanly is the failure"
-    )]
-    async fn stop(self) {
-        self.stop.send(()).expect("stopping the worker");
-        tokio::time::timeout(Duration::from_secs(5), self.task)
-            .await
-            .expect("the worker stops")
-            .expect("the worker task joins")
-            .expect("the worker exits cleanly");
-    }
-}
 
 #[expect(
     clippy::expect_used,
@@ -647,7 +506,7 @@ async fn rejected_but_attributable_command_gets_one_failed_report() {
         .subscribe("evt.platform.operation.reported.v1")
         .await
         .expect("subscribing to operation reports");
-    let worker = BusWorker::start(&database).await;
+    let worker = start_worker(&database).await;
 
     let command = command_with(
         Uuid::now_v7(),
@@ -699,18 +558,17 @@ async fn rejected_but_attributable_command_gets_one_failed_report() {
         "a redelivered rejection reports nothing more"
     );
     let stored: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.outbox_events \
-         where event_type = 'platform.operation.reported.v1'",
+        "select count(*) from threads_archive.outbox \
+         where subject = 'evt.platform.operation.reported.v1'",
     )
     .fetch_one(database.database.pool())
     .await
     .expect("counting reports");
-    let rejected: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.inbox_events where handler_outcome = 'rejected'",
-    )
-    .fetch_one(database.database.pool())
-    .await
-    .expect("counting rejections");
+    let rejected: i64 =
+        sqlx::query_scalar("select count(*) from threads_archive.inbox where outcome = 'rejected'")
+            .fetch_one(database.database.pool())
+            .await
+            .expect("counting rejections");
     let captures: i64 = sqlx::query_scalar("select count(*) from threads_archive.captures")
         .fetch_one(database.database.pool())
         .await
@@ -754,7 +612,7 @@ async fn unattributable_commands_are_terminated_without_a_report() {
         ))
         .await
         .expect("subscribing to termination advisories");
-    let worker = BusWorker::start(&database).await;
+    let worker = start_worker(&database).await;
 
     context
         .publish(COMMAND_SUBJECT, "{\"not\":\"an envelope\"}".into())
@@ -775,7 +633,7 @@ async fn unattributable_commands_are_terminated_without_a_report() {
             "{what} is terminated, not acknowledged"
         );
     }
-    let reports: i64 = sqlx::query_scalar("select count(*) from threads_archive.outbox_events")
+    let reports: i64 = sqlx::query_scalar("select count(*) from threads_archive.outbox")
         .fetch_one(database.database.pool())
         .await
         .expect("counting outbox rows");
@@ -804,10 +662,10 @@ async fn a_failing_inbox_write_naks_and_the_command_completes_on_redelivery() {
         .subscribe("evt.platform.operation.reported.v1")
         .await
         .expect("subscribing to operation reports");
-    let worker = BusWorker::start(&database).await;
+    let worker = start_worker(&database).await;
     let pool = database.database.pool();
 
-    sqlx::query("alter table threads_archive.inbox_events rename to inbox_events_offline")
+    sqlx::query("alter table threads_archive.inbox rename to inbox_offline")
         .execute(pool)
         .await
         .expect("taking the inbox offline");
@@ -819,12 +677,18 @@ async fn a_failing_inbox_write_naks_and_the_command_completes_on_redelivery() {
         .to_owned();
     publish_command(&context, &command).await;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert!(
-        !worker.task.is_finished(),
-        "a transient inbox failure must not end the worker"
+    let consumer = worker
+        .readiness
+        .components()
+        .into_iter()
+        .find(|(name, _)| name == CONSUMER_NAME);
+    assert_eq!(
+        consumer,
+        Some((CONSUMER_NAME.to_owned(), ComponentState::Ready)),
+        "a transient inbox failure must not end the consumer"
     );
 
-    sqlx::query("alter table threads_archive.inbox_events_offline rename to inbox_events")
+    sqlx::query("alter table threads_archive.inbox_offline rename to inbox")
         .execute(pool)
         .await
         .expect("bringing the inbox back");

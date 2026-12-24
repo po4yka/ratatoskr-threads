@@ -1,20 +1,20 @@
-//! Threads' narrow `JetStream` boundary.
+//! The bus side of the service on `ratatoskr-service-runtime`: the connection of the Threads
+//! identity, its two durables and the supervised tasks that use them.
 //!
-//! This service pulls only its provider-specific command subject and emits
-//! only event facts already durably written to its transactional outbox.
+//! This service pulls only its provider-specific command and Knowledge's acknowledgements, and
+//! publishes only facts that its transactional outbox already holds. Edge provisions both
+//! durables. The consumer of the crate compares each with its specification at every start and
+//! never creates or changes one.
 
-use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use async_nats::jetstream;
-use futures_util::StreamExt as _;
+use ratatoskr_service_runtime::{ConsumerSpec, Handler, InboxProcessor, NatsPublisher, Supervisor};
 
-use crate::browser_capture_command::{BrowserCaptureCommand, Intake};
-use crate::browser_capture_inbox::{BrowserCaptureInbox, BrowserCaptureInboxError};
-use crate::outbox_relay::flush_outbox;
+use crate::browser_capture_inbox::BrowserCaptureHandler;
+use crate::deletion_acks::{DeletionAckHandler, register_metrics};
 use crate::removal_acknowledgement::ResendPolicy;
-use crate::{Database, PersistenceError};
+use crate::{Database, outbox};
 
 /// The fleet-owned command stream declared by Platform.
 pub const COMMAND_STREAM: &str = "ratatoskr_commands";
@@ -22,311 +22,99 @@ pub const COMMAND_STREAM: &str = "ratatoskr_commands";
 pub const COMMAND_SUBJECT: &str = "cmd.threads.capture.requested.v1";
 /// Durable cursor name for this provider command handler.
 pub const CONSUMER_NAME: &str = "threads_browser_capture";
+/// The stream that holds Knowledge's acknowledgements.
+pub const EVENTS_STREAM: &str = "ratatoskr_events";
+/// The only event subject this service may consume.
+pub const ACKS_SUBJECT: &str = "evt.knowledge.deletion.acknowledged.v1";
+/// The durable of the acknowledgements.
+pub const ACKS_DURABLE: &str = "ratatoskr_threads_deletion_acks";
 /// The inbox prefix of the Threads identity: the one subject tree its stanza in the deployed ACL
 /// lets it subscribe to (`subscribe.allow = ["_INBOX_threads.>"]`). Every `JetStream` reply reaches
 /// the service on a subject under it, so a connection without the prefix never receives one.
 pub const INBOX_PREFIX: &str = "_INBOX_threads";
-const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// How long the broker connection may stay down before the worker gives up and the process is
-/// restarted by its supervisor.
-const DISCONNECT_GRACE: Duration = Duration::from_secs(5);
-/// The redelivery delay after a transient failure to commit a command (S02 item 7).
-const TRANSIENT_NAK_DELAY: Duration = Duration::from_secs(2);
+/// The acknowledgement wait that Edge provisions for both durables.
+const ACK_WAIT: Duration = Duration::from_secs(30);
 
-/// A connected NATS client retained beside its `JetStream` context.
-#[derive(Debug, Clone)]
-pub struct NatsConnection {
-    client: async_nats::Client,
-    context: jetstream::Context,
-}
-
-impl NatsConnection {
-    /// Connects without a credential for a local development broker.
-    ///
-    /// Production deployments configure an nkey path and use
-    /// [`Self::connect_with_nkey`] instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NatsError`] when NATS refuses the connection.
-    pub async fn connect(url: &str) -> Result<Self, NatsError> {
-        let client = async_nats::ConnectOptions::new()
-            .custom_inbox_prefix(INBOX_PREFIX)
-            .connect(url)
-            .await
-            .map_err(|error| NatsError::Bus(error.to_string()))?;
-        Ok(Self {
-            context: jetstream::new(client.clone()),
-            client,
-        })
-    }
-
-    /// Connects using the service nkey at `seed_path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NatsError`] when the credential cannot be read or NATS
-    /// refuses the connection.
-    pub async fn connect_with_nkey(url: &str, seed_path: &Path) -> Result<Self, NatsError> {
-        let seed = std::fs::read_to_string(seed_path).map_err(NatsError::Credential)?;
-        let client = async_nats::ConnectOptions::with_nkey(seed.trim().to_owned())
-            .custom_inbox_prefix(INBOX_PREFIX)
-            .connect(url)
-            .await
-            .map_err(|error| NatsError::Bus(error.to_string()))?;
-        Ok(Self {
-            context: jetstream::new(client.clone()),
-            client,
-        })
-    }
-
-    /// The `JetStream` context of this connection, for the other consumers of the same identity.
-    #[must_use]
-    pub fn jetstream(&self) -> &jetstream::Context {
-        &self.context
-    }
-
-    /// Whether the connection is currently usable without a network probe.
-    #[must_use]
-    pub fn is_connected(&self) -> bool {
-        matches!(
-            self.client.connection_state(),
-            async_nats::connection::State::Connected
-        )
-    }
-}
-
-/// NATS or outbox processing failed.
+/// The connection cannot be opened. The text holds no part of the seed.
 #[derive(Debug, thiserror::Error)]
-pub enum NatsError {
+pub enum ConnectError {
     /// The configured nkey seed could not be read.
     #[error("the NATS credential could not be read")]
     Credential(#[source] std::io::Error),
-    /// NATS rejected or failed a protocol operation.
-    #[error("the NATS operation failed")]
-    Bus(String),
-    /// An owned persistence operation failed.
-    #[error(transparent)]
-    Persistence(#[from] PersistenceError),
-    /// An outbox row requested a subject outside this service's NATS grant.
-    #[error("the outbox event type is not permitted for Threads publication")]
-    UnexpectedOutboxEventType,
-    /// The broker did not acknowledge a publication.
-    ///
-    /// A missing acknowledgement is indistinguishable from a permission denial.
-    #[error(
-        "the broker did not acknowledge a publication; check the NATS server log for a Publish Violation"
-    )]
-    Unacknowledged,
+    /// The server cannot be reached or refuses the identity.
+    #[error("the bus cannot be reached")]
+    Server(#[from] async_nats::ConnectError),
 }
 
-/// Notices a broker connection that stays down.
-#[derive(Debug, Default)]
-struct ConnectionWatch {
-    lost_since: Option<tokio::time::Instant>,
-}
-
-impl ConnectionWatch {
-    /// Fails once the connection has been down for longer than [`DISCONNECT_GRACE`]; a brief
-    /// reconnect is tolerated.
-    fn check(&mut self, connection: &NatsConnection) -> Result<(), NatsError> {
-        if connection.is_connected() {
-            self.lost_since = None;
-            return Ok(());
-        }
-        let since = *self
-            .lost_since
-            .get_or_insert_with(tokio::time::Instant::now);
-        if since.elapsed() >= DISCONNECT_GRACE {
-            return Err(NatsError::Bus("the NATS connection was lost".to_owned()));
-        }
-        Ok(())
-    }
-}
-
-/// Runs the durable Threads command consumer and the outbox pump until `stop` resolves.
-///
-/// `resend` is when an unacknowledged `social.source.removed.v1` fact is published again (see
-/// [`crate::removal_acknowledgement`]).
-///
-/// A capture is acknowledged only after its inbox/capture/outbox transaction
-/// committed and every pending outbox fact was acknowledged by `JetStream`.
-/// A Threads command this build refuses (an unmappable permalink, widened provenance) still
-/// names an operation and an owner, so its inbox marker and a terminal `Inaccessible` report
-/// commit together before it is acknowledged. Input nobody is waiting on (undecodable, another
-/// provider, no owner) is terminated: a redelivery cannot repair it. A failed inbox write is
-/// negatively acknowledged with a 2 s delay and the worker keeps running (S02 item 7).
+/// Connects to `url` with the nkey seed at `seed_path`, or without a credential for a local
+/// development broker.
 ///
 /// # Errors
 ///
-/// Returns [`NatsError`] when the broker, owned persistence, or event
-/// publication cannot progress. The caller should restart the worker; the
-/// durable consumer and inbox make that safe.
-pub async fn run(
-    connection: &NatsConnection,
-    database: &Database,
-    resend: ResendPolicy,
-    stop: impl Future<Output = ()> + Send,
-) -> Result<(), NatsError> {
-    let consumer = open_consumer(&connection.context).await?;
-    let mut messages = consumer
-        .messages()
-        .await
-        .map_err(|error| NatsError::Bus(error.to_string()))?;
-    let inbox = BrowserCaptureInbox::new(database);
-    let mut outbox_ticker = tokio::time::interval(OUTBOX_POLL_INTERVAL);
-    outbox_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tokio::pin!(stop);
-    let mut watch = ConnectionWatch::default();
-
-    flush_outbox(&connection.context, database.pool(), resend).await?;
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut stop => return Ok(()),
-            _ = outbox_ticker.tick() => {
-                watch.check(connection)?;
-                flush_outbox(&connection.context, database.pool(), resend).await?;
-            }
-            message = messages.next() => {
-                let Some(message) = message else {
-                    return Err(NatsError::Bus("the durable command stream ended".to_owned()));
-                };
-                let message = message.map_err(|error| NatsError::Bus(error.to_string()))?;
-                handle_delivery(connection, database, resend, &inbox, &message).await?;
-            }
+/// [`ConnectError`] when the seed cannot be read or NATS refuses the connection.
+pub async fn connect(
+    url: &str,
+    seed_path: Option<&Path>,
+) -> Result<async_nats::Client, ConnectError> {
+    let options = match seed_path {
+        Some(path) => {
+            let seed = tokio::fs::read_to_string(path)
+                .await
+                .map_err(ConnectError::Credential)?;
+            async_nats::ConnectOptions::with_nkey(seed.trim().to_owned())
         }
-    }
-}
-
-/// Settles one command delivery: commit, then publish, then acknowledge.
-async fn handle_delivery(
-    connection: &NatsConnection,
-    database: &Database,
-    resend: ResendPolicy,
-    inbox: &BrowserCaptureInbox<'_>,
-    message: &jetstream::Message,
-) -> Result<(), NatsError> {
-    let delivered = match BrowserCaptureCommand::intake(&message.payload) {
-        Intake::Accepted(command) => inbox.deliver(&command).await,
-        Intake::Rejected { command, reason } => {
-            tracing::warn!(%reason, "reporting a refused Threads browser capture command as inaccessible");
-            inbox.reject(&command).await
-        }
-        Intake::Invalid(reason) => {
-            tracing::warn!(%reason, "terminating a browser capture command that nobody is waiting on");
-            return settle(message, jetstream::AckKind::Term).await;
-        }
+        None => async_nats::ConnectOptions::new(),
     };
-    match delivered {
-        Ok(_) => {
-            flush_outbox(&connection.context, database.pool(), resend).await?;
-            settle(message, jetstream::AckKind::Ack).await
-        }
-        Err(BrowserCaptureInboxError::Persistence(error)) => {
-            tracing::warn!(%error, "the inbox write failed; the command will be redelivered");
-            settle(message, jetstream::AckKind::Nak(Some(TRANSIENT_NAK_DELAY))).await
-        }
-        Err(other) => Err(NatsError::Bus(other.to_string())),
-    }
+    Ok(options
+        .custom_inbox_prefix(INBOX_PREFIX)
+        .connect(url)
+        .await?)
 }
 
-async fn settle(message: &jetstream::Message, kind: jetstream::AckKind) -> Result<(), NatsError> {
-    message
-        .ack_with(kind)
-        .await
-        .map_err(|error| NatsError::Bus(error.to_string()))
+/// Starts the task that queues due removals again, refreshes the outbox gauges and deletes old
+/// rows. It needs no bus.
+pub fn spawn_outbox_upkeep(tasks: &mut Supervisor, database: &Database, resend: ResendPolicy) {
+    let database = database.clone();
+    tasks.spawn("outbox_upkeep", move |attempt| {
+        outbox::keep_up(database.clone(), resend, attempt)
+    });
 }
 
-/// Verifies the command stream and durable consumer before readiness flips.
+/// Starts the relay and the consumers of both durables over `client`.
 ///
 /// # Errors
 ///
-/// Returns [`NatsError`] when the deployed service identity cannot reach the
-/// fleet command stream, its preprovisioned durable cursor, or its exact
-/// provider-specific filter.
-pub async fn ensure_command_consumer(connection: &NatsConnection) -> Result<(), NatsError> {
-    let _consumer = open_consumer(&connection.context).await?;
+/// `sqlx::Error` when the schema name is refused, which the tests rule out.
+pub fn spawn_bus_tasks(
+    tasks: &mut Supervisor,
+    client: &async_nats::Client,
+    database: &Database,
+) -> Result<(), sqlx::Error> {
+    register_metrics();
+    tasks.spawn_relay(outbox::relay(database, NatsPublisher::new(client.clone()))?);
+    let commands = ConsumerSpec::new(COMMAND_STREAM, CONSUMER_NAME, [COMMAND_SUBJECT], ACK_WAIT);
+    let captures = processor(database, CONSUMER_NAME, BrowserCaptureHandler)?;
+    tasks.spawn_consumer(client.clone(), commands, captures);
+    let answers = ConsumerSpec::new(EVENTS_STREAM, ACKS_DURABLE, [ACKS_SUBJECT], ACK_WAIT);
+    let acknowledgements = processor(database, ACKS_DURABLE, DeletionAckHandler)?;
+    tasks.spawn_consumer(client.clone(), answers, acknowledgements);
     Ok(())
 }
 
-async fn open_consumer(
-    context: &jetstream::Context,
-) -> Result<jetstream::consumer::Consumer<jetstream::consumer::pull::Config>, NatsError> {
-    let consumer = context
-        .get_consumer_from_stream::<jetstream::consumer::pull::Config, _, _>(
-            CONSUMER_NAME,
-            COMMAND_STREAM,
-        )
-        .await
-        .map_err(|error| NatsError::Bus(error.to_string()))?;
-    let info = consumer.cached_info();
-    validate_preprovisioned_consumer(&info.stream_name, &info.name, &info.config)?;
-    Ok(consumer)
-}
-
-fn validate_preprovisioned_consumer(
-    stream_name: &str,
-    consumer_name: &str,
-    config: &jetstream::consumer::Config,
-) -> Result<(), NatsError> {
-    if stream_name != COMMAND_STREAM
-        || consumer_name != CONSUMER_NAME
-        || config.durable_name.as_deref() != Some(CONSUMER_NAME)
-    {
-        return Err(NatsError::Bus(
-            "the preprovisioned consumer has the wrong durable identity".to_owned(),
-        ));
-    }
-    if config.filter_subject != COMMAND_SUBJECT {
-        return Err(NatsError::Bus(
-            "the preprovisioned consumer has the wrong subject filter".to_owned(),
-        ));
-    }
-    if config.deliver_subject.is_some()
-        || config.ack_policy != async_nats::jetstream::consumer::AckPolicy::Explicit
-    {
-        return Err(NatsError::Bus(
-            "the preprovisioned consumer is not an explicit-ack pull consumer".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{COMMAND_STREAM, COMMAND_SUBJECT, CONSUMER_NAME, validate_preprovisioned_consumer};
-    use async_nats::jetstream::consumer::{AckPolicy, Config};
-
-    fn pull_config() -> Config {
-        Config {
-            durable_name: Some(CONSUMER_NAME.to_owned()),
-            filter_subject: COMMAND_SUBJECT.to_owned(),
-            ack_policy: AckPolicy::Explicit,
-            ..Config::default()
-        }
-    }
-
-    #[test]
-    fn preprovisioned_consumer_must_be_the_exact_explicit_ack_pull_durable() {
-        assert!(
-            validate_preprovisioned_consumer(COMMAND_STREAM, CONSUMER_NAME, &pull_config()).is_ok()
-        );
-
-        let mut push = pull_config();
-        push.deliver_subject = Some("deliver.somewhere.else".to_owned());
-        assert!(validate_preprovisioned_consumer(COMMAND_STREAM, CONSUMER_NAME, &push).is_err());
-
-        let mut wrong_ack = pull_config();
-        wrong_ack.ack_policy = AckPolicy::All;
-        assert!(
-            validate_preprovisioned_consumer(COMMAND_STREAM, CONSUMER_NAME, &wrong_ack).is_err()
-        );
-
-        let mut wrong_filter = pull_config();
-        wrong_filter.filter_subject = "cmd.x.capture.requested.v1".to_owned();
-        assert!(
-            validate_preprovisioned_consumer(COMMAND_STREAM, CONSUMER_NAME, &wrong_filter).is_err()
-        );
-    }
+/// Applies each message of `durable` once with `handler`, in one transaction with its inbox row.
+///
+/// # Errors
+///
+/// `sqlx::Error` when the schema name is refused, which the tests rule out.
+pub fn processor<H: Handler>(
+    database: &Database,
+    durable: &str,
+    handler: H,
+) -> Result<InboxProcessor<H>, sqlx::Error> {
+    Ok(InboxProcessor::new(
+        database.pool().clone(),
+        outbox::inbox()?,
+        durable,
+        handler,
+    ))
 }
