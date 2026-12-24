@@ -1,7 +1,7 @@
 # Official OAuth
 
 How Ratatoskr stores the official grant of a connected Threads account and which capabilities the
-grant gives. The library implements this; the service does not start it yet, and no provider HTTP
+grant gives. The product does not offer this lane. The library implements this; the service does not start it yet, and no provider HTTP
 adapter exists.
 
 ## Credentials

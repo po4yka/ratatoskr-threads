@@ -7,6 +7,8 @@ still binds the change that adds the behaviour.
 
 ## Official account and OAuth
 
+The product does not offer this lane. The rules bind the code that exists.
+
 - Implement only what the supported API and the granted scopes allow: the connected identity, the
   user's own posts and replies, and available interactions or insights. Publishing needs separate
   authorization and an explicit product scope.

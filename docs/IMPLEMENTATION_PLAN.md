@@ -5,8 +5,8 @@
 3. Implement explicit capture, permalink canonicalization, idempotency, and unavailable fallback.
 4. Implement supported public resolution and relation graph normalization.
 5. Publish SocialSource and integrate with Knowledge.
-6. Add encrypted official OAuth and account capability discovery.
-7. Add own-post/reply synchronization.
+6. Add encrypted official OAuth and account capability discovery. **Code complete, not offered by the product.**
+7. Add own-post/reply synchronization. **Code complete, not offered by the product.**
 8. Implement immutable safe Data Export import and completeness report.
 9. **Complete:** media retention, privacy deletion propagation, budgeted re-resolution, and restartable parser reprocessing with dry-run reports.
 10. Add optional publishing/reply only after separate consent ADR and tests.
