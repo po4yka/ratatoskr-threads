@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::capability::SavedAuthority;
 use crate::database::{Database, PersistenceError};
 use crate::permalink::{CanonicalizedUrl, Permalink, PermalinkError};
-use crate::publishing;
+use crate::{library, publishing};
 
 /// The longest idempotency key intake accepts, in bytes.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
@@ -516,6 +516,7 @@ impl<'a> CaptureStore<'a> {
     /// Returns [`CaptureError::Persistence`] when an archive-owned query
     /// fails.
     pub async fn submit(&self, request: &CaptureRequest) -> Result<SubmitOutcome, CaptureError> {
+        let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
         let inserted: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
             "insert into threads_archive.captures \
              (capture_id, user_ref, idempotency_key, canonical_url, original_url, \
@@ -534,11 +535,18 @@ impl<'a> CaptureStore<'a> {
         .bind(request.client_source().wire_value())
         .bind(CaptureStatus::Accepted.wire_value())
         .bind(request.note())
-        .fetch_optional(self.pool)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(PersistenceError::Query)?;
 
         if let Some((capture_id, captured_at)) = inserted {
+            library::insert_captured(&mut transaction, capture_id)
+                .await
+                .map_err(PersistenceError::Query)?;
+            transaction
+                .commit()
+                .await
+                .map_err(PersistenceError::Query)?;
             return Ok(SubmitOutcome::Created(CaptureRecord::accepted(
                 request,
                 capture_id,
@@ -549,7 +557,7 @@ impl<'a> CaptureStore<'a> {
         let row: Option<CaptureRow> = sqlx::query_as(REPLAY_QUERY)
             .bind(request.user_ref())
             .bind(request.idempotency_key())
-            .fetch_optional(self.pool)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(PersistenceError::Query)?;
         let record = record_from_row(row.ok_or_else(replayed_row_vanished)?)?;

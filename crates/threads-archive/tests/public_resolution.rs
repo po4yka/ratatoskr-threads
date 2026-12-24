@@ -39,10 +39,16 @@ fn parses_supported_public_fixture_deterministically() {
         "https://www.threads.net/@example/post/Dz9qL"
     );
     assert_eq!(post.parser_version, PARSER_VERSION);
-    assert_eq!(
-        post.embed_html,
-        "<blockquote id=\"ig-tp-Dz9qL\">Public text</blockquote>"
+    assert!(
+        !format!("{post:?}").contains("Public text"),
+        "nothing of the embed HTML is normalized"
     );
+
+    let without_html = FIXTURE.replace("\"html\"", "\"other\"");
+    assert!(matches!(
+        parse_observation(requested.permalink(), &without_html),
+        Err(PublicResolutionError::MissingField("html"))
+    ));
 }
 
 #[test]
@@ -313,7 +319,6 @@ fn post(provider_post_id: &str, relations: Vec<RelationInput>) -> PublicPost {
     PublicPost {
         provider_post_id: provider_post_id.to_owned(),
         permalink: permalink.permalink().clone(),
-        embed_html: format!("<blockquote>{provider_post_id}</blockquote>"),
         parser_version: PARSER_VERSION,
         relations,
     }

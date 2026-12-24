@@ -370,6 +370,11 @@ create index captures_resolution_due_idx
     on threads_archive.captures (next_resolution_at)
     where operation_id is not null and operation_reported_at is null;
 
+-- The captures of one post of one owner. The sixth part of a canonical URL is the post code, which
+-- is the provider identity of a captured post.
+create index captures_owner_post_idx
+    on threads_archive.captures (user_ref, split_part(canonical_url, '/', 6), captured_at desc);
+
 comment on constraint captures_acquisition_method_check on threads_archive.captures is
     'How the capture reached this service. Closed vocabulary; enforced by the database. The '
     'values equal the published social-contract grammar plus telegram_capture, the documented '
@@ -400,6 +405,9 @@ create table threads_archive.capture_resolutions (
     constraint capture_resolutions_outcome_check
         check (outcome in ('resolved', 'partial', 'unavailable', 'resolver_failed'))
 );
+
+create index capture_resolutions_capture_idx
+    on threads_archive.capture_resolutions (capture_id, observed_at desc);
 
 comment on table threads_archive.capture_resolutions is
     'Public resolver/oEmbed observations per capture, with the raw response kept as evidence.';
@@ -485,6 +493,9 @@ create table threads_archive.export_runs (
         check (outcome in ('running', 'completed', 'completed_with_warnings', 'failed'))
 );
 
+create index export_runs_owner_idx
+    on threads_archive.export_runs (user_ref, started_at desc, run_id desc);
+
 comment on table threads_archive.export_runs is
     'One restartable parse/reconcile pass over an imported archive, with its completeness evidence.';
 
@@ -517,6 +528,41 @@ comment on table threads_archive.export_records is
     'What one export run did per record, including every unknown record it refused to drop.';
 
 -- ---------------------------------------------------------------------------------------------
+-- library_posts
+-- ---------------------------------------------------------------------------------------------
+--
+-- The posts that the read routes list for one owner. `posts` is shared between owners and has no row
+-- for a capture that did not resolve, so neither the list, its order nor an owner's own evidence can
+-- come from there.
+
+create table threads_archive.library_posts (
+    source_id        uuid        primary key,
+    user_ref         uuid        not null,
+    provider_post_id text        not null,
+    permalink        text        not null,
+    collected_at     timestamptz not null,
+    data_export_id   uuid,
+    export_text      text,
+    relations        jsonb       not null default '[]',
+    constraint library_posts_user_post_key unique (user_ref, provider_post_id),
+    constraint library_posts_data_export_id_fkey foreign key (data_export_id)
+        references threads_archive.export_runs (run_id)
+);
+
+create index library_posts_owner_idx
+    on threads_archive.library_posts (user_ref, collected_at desc, source_id desc);
+
+comment on table threads_archive.library_posts is
+    'Each captured or imported post of an owner once, under its social_source_id. collected_at and '
+    'source_id order the list and never change.';
+comment on column threads_archive.library_posts.data_export_id is
+    'The first data export of this owner that named the post; null while only a capture holds it.';
+comment on column threads_archive.library_posts.export_text is
+    'The text from the data exports of this owner. No other lane supplies a text.';
+comment on column threads_archive.library_posts.relations is
+    'The relations that this owner''s captures and data exports observed, never those of another owner.';
+
+-- ---------------------------------------------------------------------------------------------
 -- tombstones
 -- ---------------------------------------------------------------------------------------------
 --
@@ -542,6 +588,9 @@ create table threads_archive.tombstones (
             ('active', 'deleted', 'private_or_inaccessible', 'author_unavailable',
              'temporarily_unavailable', 'unknown'))
 );
+
+create index tombstones_capture_idx
+    on threads_archive.tombstones (capture_id, observed_at desc);
 
 comment on table threads_archive.tombstones is
     'Upstream availability over time. Absence of a newer observation never implies deletion.';

@@ -149,6 +149,7 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -164,6 +165,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -1980,6 +1982,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "nkeys 0.6.0",
  "oem_cp",
+ "ratatoskr-error-contracts",
  "ratatoskr-event-envelope",
  "ratatoskr-identifiers",
  "ratatoskr-operation-contracts",
@@ -2007,9 +2010,12 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "axum",
+ "chrono",
  "http-body-util",
  "metrics",
  "metrics-exporter-prometheus",
+ "ratatoskr-error-contracts",
+ "ratatoskr-identifiers",
  "ratatoskr-threads-archive",
  "secrecy",
  "serde",
@@ -2020,6 +2026,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "zip",
 ]
 
 [[package]]

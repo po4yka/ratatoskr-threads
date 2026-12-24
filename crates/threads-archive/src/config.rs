@@ -28,6 +28,8 @@ const RESEND_CAP_KEY: &str = "RATATOSKR__TOMBSTONE__RESEND_CAP_SECONDS";
 pub struct Config {
     /// Operator listener configuration.
     pub admin: AdminConfig,
+    /// Product listener configuration.
+    pub api: ApiConfig,
     /// Owned durable storage configuration.
     pub storage: StorageConfig,
     /// NATS configuration for provider-command consumption.
@@ -92,6 +94,13 @@ pub struct PublicResolutionConfig {
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminConfig {
     /// Socket address for health, metrics, and version routes.
+    pub listen_address: SocketAddr,
+}
+
+/// Loopback-only product listener configuration.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiConfig {
+    /// Socket address for the read routes that Edge proxies.
     pub listen_address: SocketAddr,
 }
 
@@ -272,6 +281,13 @@ fn apply_entry(config: &mut Config, key: &str, value: &str, violations: &mut Vec
             Ok(_) => violations.push(refused("must be a loopback address with a port")),
             Err(_) => violations.push(refused("must be a socket address")),
         },
+        "RATATOSKR__API__LISTEN_ADDRESS" => match value.parse::<SocketAddr>() {
+            Ok(address) if address.ip().is_loopback() && address.port() != 0 => {
+                config.api.listen_address = address;
+            }
+            Ok(_) => violations.push(refused("must be a loopback address with a port")),
+            Err(_) => violations.push(refused("must be a socket address")),
+        },
         "RATATOSKR__STORAGE__DATABASE_URL" => {
             match value.parse::<sqlx::postgres::PgConnectOptions>() {
                 Ok(_) => {
@@ -387,6 +403,9 @@ impl Default for Config {
         Self {
             admin: AdminConfig {
                 listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9084),
+            },
+            api: ApiConfig {
+                listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8101),
             },
             storage: StorageConfig { database_url: None },
             bus: BusConfig {

@@ -7,6 +7,9 @@ Threads' API surface is limited and evolving, and the monolith captured Threads 
 ## The matrix
 
 Explicit capture, public resolution, own-account synchronization, and Data Export are implemented.
+`Supported` speaks of the code, not of the product: the product offers `ExplicitCapture` with
+`PublicResolution`, and `DataExport`. It does not offer `OwnAccountSync`, which nothing in the service
+starts.
 Own-account synchronization runs only when current official capability evaluation allows it, records
 an opaque completed-page checkpoint, and never treats limited provider pages as account-history or
 native-Saved completeness. Data Export is a bounded, raw-first `threads-export-v1` observation,
@@ -74,7 +77,7 @@ Published social contracts are consumed directly from the exact revision that `C
 | `SocialRelationKind` (open token grammar) | `RelationKind` validated token; `post_relations.relation_kind` CHECK widened to the same regex | aligned by widening the schema in place |
 | `SocialRelation` (kind + target external id) | `PostRelation` (explicit referencing side + kind + target) | aligned; direction made explicit data |
 | `UpstreamAvailability` (`available`, `unavailable`, `deleted_upstream`) | `active -> available`; `deleted -> deleted_upstream`; observed inaccessible/unavailable states -> `unavailable` | aligned for published resolved sources |
-| `CaptureCompleteness` (`complete`, `partial`) | public-resolution source facts are `complete` for the bounded oEmbed representation; later media/export lanes own any partial warnings | aligned for item 5 |
+| `CaptureCompleteness` (`complete`, `partial`) | a fact without a text is `partial` with the warning `social.source.text_not_available`, which is every fact that only public resolution describes; a fact with a text is `complete` | aligned |
 | `SocialFolderMembership` | not applicable | Threads exposes no provider-native saved-folder membership through a supported surface |
 
 Gaps found and their disposition:

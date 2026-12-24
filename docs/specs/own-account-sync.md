@@ -1,8 +1,8 @@
 # Own-account synchronization
 
-How the posts and replies of a connected account enter the archive through the official API. The library
-implements this behind a provider interface; no provider adapter exists, and the service does not start the
-scheduler yet.
+How the posts and replies of a connected account enter the archive through the official API. The product
+does not offer it. The library implements this behind a provider interface; no provider adapter exists, and
+the service does not start the scheduler.
 
 ## Scope
 

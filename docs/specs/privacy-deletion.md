@@ -28,10 +28,11 @@ about it. The library implements this; the service has no route or command for i
 - The deletion removes the capture with its note, its resolution attempts and its own artifacts.
 - The post, its relations, raw evidence and media stay while another capture, an official connection or
   another owner's source needs them.
-- When the owner has no other capture or official connection for the source, the source, its revisions and its
+- When the owner has no other capture, official connection or Data Export for the source, the source, its revisions and its
   Knowledge links go, and one [`social.source.removed.v1`](social-source-publishing.md#local-removal) commits.
 - A deletion never claims a native unsave or an upstream deletion.
-- Planned: a holding from a Data Export also keeps the source.
+- The post leaves [the list of the owner](read-routes.md) with the last capture, unless a Data Export named it.
+- No operation deletes a Data Export yet, so a post that an export named stays in the archive.
 
 ## Connection
 

@@ -44,14 +44,27 @@ async fn spawn_service(database_url: &str, admin_port: u16) -> Child {
     spawn_service_with_bus(database_url, admin_port, &nats_url()).await
 }
 
-#[expect(clippy::expect_used, reason = "boot-test helper; see free_port")]
 async fn spawn_service_with_bus(database_url: &str, admin_port: u16, bus_url: &str) -> Child {
+    spawn_service_on(database_url, admin_port, free_port(), bus_url).await
+}
+
+#[expect(clippy::expect_used, reason = "boot-test helper; see free_port")]
+async fn spawn_service_on(
+    database_url: &str,
+    admin_port: u16,
+    api_port: u16,
+    bus_url: &str,
+) -> Child {
     ensure_edge_provisioning().await;
     Command::new(BIN)
         .env("RATATOSKR__STORAGE__DATABASE_URL", database_url)
         .env(
             "RATATOSKR__ADMIN__LISTEN_ADDRESS",
             format!("127.0.0.1:{admin_port}"),
+        )
+        .env(
+            "RATATOSKR__API__LISTEN_ADDRESS",
+            format!("127.0.0.1:{api_port}"),
         )
         .env("RATATOSKR__BUS__URL", bus_url)
         .env(
@@ -288,6 +301,36 @@ async fn invalid_configuration_exits_78_with_value_free_report() {
     assert!(!rendered.contains("10.9.8.7"), "values never render");
 }
 
+/// Edge reaches the product listener, so it must carry no operator route, and the operator plane
+/// must carry no private read.
+#[tokio::test]
+async fn each_listener_serves_only_its_own_routes() {
+    let test = TestDatabase::create().await.expect("a fresh test database");
+    let (admin, api) = (free_port(), free_port());
+    let mut child = spawn_service_on(&test_url(test.name()), admin, api, &nats_url()).await;
+    let started = Instant::now();
+    while started.elapsed() < READY_TIMEOUT
+        && http_get(admin, "/health/ready").is_none_or(|(status, _)| status != 200)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (status, body) = http_get(api, "/v1/threads/posts").expect("the product listener answers");
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("threads.request.unauthenticated"), "{body}");
+    for path in ["/metrics", "/health/ready", "/version"] {
+        let (status, _) = http_get(api, path).expect("the product listener answers");
+        assert_eq!(status, 404, "{path}");
+    }
+    let (status, _) = http_get(admin, "/v1/threads/posts").expect("the operator plane answers");
+    assert_eq!(status, 404);
+
+    send_sigterm(&child);
+    let exited = wait_with_timeout(&mut child, READY_TIMEOUT).expect("no wait error");
+    assert_eq!(exited, Some(0), "both listeners drain on SIGTERM");
+    test.cleanup().await.expect("cleanup drops");
+}
+
 #[tokio::test]
 async fn missing_database_url_refuses_startup() {
     let port = free_port();
@@ -426,6 +469,11 @@ fn the_shipped_example_loads() {
         shipped("RATATOSKR__BUS__NKEY_SEED_PATH"),
         Some("/etc/ratatoskr/threads.nkey"),
         "the seed lives at the path every service's table row names"
+    );
+    assert_eq!(
+        shipped("RATATOSKR__API__LISTEN_ADDRESS"),
+        Some("127.0.0.1:8101"),
+        "Edge proxies /v1/threads to this port"
     );
     assert_eq!(
         shipped("RATATOSKR__STORAGE__DATABASE_URL"),

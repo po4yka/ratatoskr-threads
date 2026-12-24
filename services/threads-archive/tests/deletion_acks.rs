@@ -162,6 +162,10 @@ fn spawn_service(broker: &PrivateBroker, test: &TestDatabase, port: u16) -> Chil
             format!("{base}/{}", test.name()),
         )
         .env("RATATOSKR__ADMIN__LISTEN_ADDRESS", format!("{HOST}:{port}"))
+        .env(
+            "RATATOSKR__API__LISTEN_ADDRESS",
+            format!("{HOST}:{}", free_port()),
+        )
         .env("RATATOSKR__BUS__URL", broker.url())
         .env(
             "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT",

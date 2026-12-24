@@ -35,6 +35,8 @@ pub mod database;
 pub mod deletion_acks;
 /// Privacy-safe observational linkage to completed Knowledge analyses.
 pub mod knowledge;
+/// The posts and data exports of one owner, as the read routes show them.
+pub mod library;
 /// Explicit policy for provider-media metadata, byte archival, and retention.
 pub mod media_retention;
 /// Provider-specific JetStream command consumption and transactional-outbox publication.
@@ -60,8 +62,8 @@ pub mod removal_acknowledgement;
 pub mod telemetry;
 
 pub use config::{
-    AdminConfig, BusConfig, Config, ConfigError, Limits, PublicResolutionConfig, StorageConfig,
-    TelemetryConfig, TombstoneConfig,
+    AdminConfig, ApiConfig, BusConfig, Config, ConfigError, Limits, PublicResolutionConfig,
+    StorageConfig, TelemetryConfig, TombstoneConfig,
 };
 pub use database::{Database, PersistenceError};
 pub use telemetry::{TelemetryError, TelemetryGuard, init_telemetry};

@@ -2,7 +2,9 @@
 
 ## Inbound
 
-OAuth connect/callback/refresh/revoke, capability refresh, own-content sync, explicit capture resolve, Data Export import, re-resolve, optional publish/reply, privacy/delete, and operation commands.
+Read routes for one user on the product listener: [`read-routes`](specs/read-routes.md).
+
+OAuth connect/callback/refresh/revoke, capability refresh, own-content sync, explicit capture resolve, Data Export import, re-resolve, optional publish/reply, privacy/delete, and operation commands. The product offers neither the account commands nor the own-content sync, and no route or command starts them.
 
 ## Outbound
 

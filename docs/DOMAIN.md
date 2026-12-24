@@ -2,7 +2,7 @@
 
 ## Terms
 
-- **Account connection:** identity, credentials, scopes, capabilities, status.
+- **Account connection** (in code, not offered by the product): identity, credentials, scopes, capabilities, status.
 - **Post:** provider content node.
 - **Relation:** reply-to, thread-root, quote, repost, or other documented edge.
 - **Capture:** explicit local save request with canonical permalink and context; the submitted URL text is preserved beside the canonical form.

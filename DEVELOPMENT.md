@@ -83,13 +83,14 @@ put the binary from `nats:2.15.4-alpine` on `PATH`. A missing binary fails the t
 docker compose up -d
 cargo run -p ratatoskr-threads-archive-service
 # operator plane on 127.0.0.1:9084: /health/live /health/ready /metrics /version
+# read routes on 127.0.0.1:8101 under /v1/threads (docs/specs/read-routes.md)
 ```
 
 `RATATOSKR__STORAGE__DATABASE_URL=postgres://threads:threads@127.0.0.1:5437/threads` is
 required to start; `<binary> check-config` validates configuration without binding (exit 78 when
 invalid).
 
-A deployment starts from `deploy/systemd/threads.conf.example`, a systemd `EnvironmentFile` that states the operator listener, the database, the bus URL and nkey seed path, and the public-resolution keys. `services/threads-archive/tests/boot.rs::the_shipped_example_loads` loads it through the configuration loader, so it cannot drift from the keys the service accepts.
+A deployment starts from `deploy/systemd/threads.conf.example`, a systemd `EnvironmentFile` that states the two listeners, the database, the bus URL and nkey seed path, and the public-resolution keys. `services/threads-archive/tests/boot.rs::the_shipped_example_loads` loads it through the configuration loader, so it cannot drift from the keys the service accepts.
 
 Parser reprocessing is an explicit operator command:
 

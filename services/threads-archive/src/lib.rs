@@ -2,12 +2,13 @@
 #![deny(missing_docs)]
 
 //! Process boundary for Ratatoskr Threads Archive: the runtime lifecycle
-//! facts and the loopback operator router.
+//! facts, the loopback operator router and the read routes of a user.
 //!
 //! - [`RuntimeState`] — the facts readiness is computed from, written by the
 //!   boot sequence and its prober, read by every readiness request.
 //! - [`admin_router`] — liveness, readiness, metrics and version, on the
 //!   operator listener only.
+//! - [`product_router`] — the read routes, on the product listener only.
 //!
 //! Every admin response carries `Cache-Control: no-store`: a cached "ready"
 //! is a routing decision made from stale data.
@@ -24,10 +25,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Serialize;
 
+mod read_api;
 /// Periodic own-account synchronization scheduling primitives.
 pub mod scheduler;
 /// Supervision of the background workers whose early return is a service fault.
 pub mod workers;
+
+pub use read_api::product_router;
 
 /// The dependency or worker has not reported anything.
 const ABSENT: u8 = 0;

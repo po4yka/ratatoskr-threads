@@ -21,6 +21,7 @@ pub const OWNED_DATA_CLASSES: &[OwnedDataClass] = &[
     OwnedDataClass::ExportReprocessingRuns,
     OwnedDataClass::ExportRuns,
     OwnedDataClass::InboxEvents,
+    OwnedDataClass::LibraryPosts,
     OwnedDataClass::LocalSourceRemovals,
     OwnedDataClass::Media,
     OwnedDataClass::OutboxEvents,
@@ -77,6 +78,7 @@ pub const CAPTURE_DELETION_CLASSIFICATIONS: &[DataClassDisposition] = &[
     ),
     disposition(OwnedDataClass::ExportRuns, DeletionAction::NotApplicable),
     disposition(OwnedDataClass::InboxEvents, DeletionAction::RetainAudit),
+    disposition(OwnedDataClass::LibraryPosts, DeletionAction::Delete),
     disposition(
         OwnedDataClass::LocalSourceRemovals,
         DeletionAction::RetainAudit,
@@ -142,6 +144,7 @@ pub const CONNECTION_DELETION_CLASSIFICATIONS: &[DataClassDisposition] = &[
     ),
     disposition(OwnedDataClass::ExportRuns, DeletionAction::NotApplicable),
     disposition(OwnedDataClass::InboxEvents, DeletionAction::RetainAudit),
+    disposition(OwnedDataClass::LibraryPosts, DeletionAction::NotApplicable),
     disposition(
         OwnedDataClass::LocalSourceRemovals,
         DeletionAction::RetainAudit,
@@ -195,6 +198,7 @@ impl OwnedDataClass {
             Self::ExportReprocessingRuns => "table:export_reprocessing_runs",
             Self::ExportRuns => "table:export_runs",
             Self::InboxEvents => "table:inbox_events",
+            Self::LibraryPosts => "table:library_posts",
             Self::LocalSourceRemovals => "table:local_source_removals",
             Self::Media => "table:media",
             Self::OutboxEvents => "table:outbox_events",

@@ -8,7 +8,7 @@
 
 The service has two separate acquisition lanes:
 
-1. **Official account lane** — user-authorized account identity, own posts/replies, and other explicitly granted capabilities.
+1. **Official account lane** — user-authorized account identity, own posts/replies, and other explicitly granted capabilities. The product does not offer it: the code exists and nothing starts it.
 2. **Explicit capture lane** — user-initiated preservation of a public Threads post through mobile, browser, Telegram, or another Ratatoskr client.
 
 A local capture records a Ratatoskr save. It does not claim authoritative membership in the native Threads Saved list unless an official API later provides that state.
@@ -139,6 +139,8 @@ It does not prove:
 - a later unavailable result equals deletion.
 
 ## 6. Official account lane
+
+The product does not offer this lane. Capture by link and Data Export import are what it offers. This section describes the code, which nothing in the service starts.
 
 ### 6.1. Capability model
 
@@ -291,8 +293,8 @@ A resolution result may include:
 
 - provider post ID;
 - canonical permalink;
-- public author metadata;
-- text;
+- public author metadata, where a surface has a field for it;
+- text, where a surface has a field for it; oEmbed has none;
 - publication timestamp;
 - reply/quote relation hints;
 - media/embed metadata;
@@ -609,7 +611,7 @@ Runtime roles may include:
 ```text
 OAuth/internal handlers
 explicit capture resolver
-account sync consumer
+account sync consumer (not offered)
 Data Export import worker
 revalidation worker
 optional publishing consumer

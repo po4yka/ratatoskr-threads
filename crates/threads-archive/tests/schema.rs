@@ -11,7 +11,7 @@ use ratatoskr_threads_archive::Database;
 use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url};
 
 /// The relations AGENTS.md's persistence vocabulary declares, no more, no fewer.
-const DECLARED_TABLES: [&str; 28] = [
+const DECLARED_TABLES: [&str; 29] = [
     "account_budgets",
     "account_sync_checkpoints",
     "accounts",
@@ -27,6 +27,7 @@ const DECLARED_TABLES: [&str; 28] = [
     "export_reprocessing_runs",
     "export_runs",
     "inbox_events",
+    "library_posts",
     "local_source_removals",
     "media",
     "outbox_events",

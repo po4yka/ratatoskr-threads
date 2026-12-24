@@ -6,6 +6,7 @@ mod raw_object_store;
 pub use raw_object_store::RawObjectStore;
 pub(crate) use raw_object_store::StoredRaw;
 
+use crate::library::{self, PostRelation};
 use crate::permalink::{CanonicalizedUrl, Permalink};
 use crate::publishing;
 use crate::relation::RelationKind;
@@ -23,14 +24,15 @@ use uuid::Uuid;
 pub const PARSER_VERSION: &str = "threads-oembed-v1";
 
 /// A normalized public post observation.
+///
+/// It has no text: the oEmbed answer has no field for one, and its `html` may only be shown as an
+/// embed. That HTML stays in the raw evidence and is not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicPost {
     /// Stable provider post identity.
     pub provider_post_id: String,
     /// The provider's canonical permalink.
     pub permalink: Permalink,
-    /// Provider-visible embed HTML, retained as metadata but never executed.
-    pub embed_html: String,
     /// Parser version responsible for this projection.
     pub parser_version: &'static str,
     /// Provider relations observed for this post. Each is normalized into a
@@ -276,9 +278,9 @@ impl<'a> PublicResolutionStore<'a> {
         .bind(raw_object_id).bind(raw.blob_ref).bind(raw.content_hash).bind(raw.byte_size).bind(raw.media_type)
         .execute(&mut *transaction).await.map_err(PersistenceError::Query)?;
         let post_id: Uuid = sqlx::query_scalar(
-            "insert into threads_archive.posts (post_id, provider_post_id, permalink, post_kind, text_content, acquisition_method, saved_authority, upstream_status) values ($1, $2, $3, 'post', $4, 'public_resolution', 'explicit_user_capture', 'active') on conflict (provider_post_id) do update set permalink = excluded.permalink, text_content = excluded.text_content, updated_at = now() returning post_id",
+            "insert into threads_archive.posts (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) values ($1, $2, $3, 'post', 'public_resolution', 'explicit_user_capture', 'active') on conflict (provider_post_id) do update set permalink = excluded.permalink, updated_at = now() returning post_id",
         )
-        .bind(Uuid::now_v7()).bind(&post.provider_post_id).bind(post.permalink.as_str()).bind(&post.embed_html)
+        .bind(Uuid::now_v7()).bind(&post.provider_post_id).bind(post.permalink.as_str())
         .fetch_one(&mut *transaction).await.map_err(PersistenceError::Query)?;
         let revision_id = Uuid::now_v7();
         let observed_at: DateTime<Utc> = sqlx::query_scalar(
@@ -292,6 +294,7 @@ impl<'a> PublicResolutionStore<'a> {
         sqlx::query("insert into threads_archive.capture_resolutions (resolution_id, capture_id, outcome, resolver_version, raw_object_id, observed_at) values ($1, $2, 'resolved', $3, $4, $5)")
             .bind(Uuid::now_v7()).bind(capture_id).bind(post.parser_version).bind(raw_object_id).bind(observed_at)
             .execute(&mut *transaction).await.map_err(PersistenceError::Query)?;
+        observe_relations(&mut transaction, capture_id, post).await?;
         publishing::append_fact(&mut transaction, capture_id)
             .await
             .map_err(|error| PersistenceError::Query(sqlx::Error::Protocol(error.to_string())))?;
@@ -334,6 +337,34 @@ fn validate_relation_sources(post: &PublicPost) -> Result<(), PublicResolutionEr
         return Err(PublicResolutionError::RelationSourceMismatch);
     }
     Ok(())
+}
+
+/// Keeps the observed relations also as the evidence of the owner of the capture.
+async fn observe_relations(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    capture_id: Uuid,
+    post: &PublicPost,
+) -> Result<(), PersistenceError> {
+    if post.relations.is_empty() {
+        return Ok(());
+    }
+    let owner: Uuid =
+        sqlx::query_scalar("select user_ref from threads_archive.captures where capture_id = $1")
+            .bind(capture_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(PersistenceError::Query)?;
+    let relations = post
+        .relations
+        .iter()
+        .map(|relation| PostRelation {
+            relation_kind: relation.relation_kind.clone(),
+            target_post_id: relation.target_provider_post_id.clone(),
+        })
+        .collect::<Vec<_>>();
+    library::add_relations(transaction, owner, &post.provider_post_id, &relations)
+        .await
+        .map_err(PersistenceError::Query)
 }
 
 async fn record_relations(
@@ -434,6 +465,7 @@ pub fn parse_observation(
     if canonical.permalink() != requested {
         return Err(PublicResolutionError::PermalinkMismatch);
     }
+    string_field(&value, "html")?;
     let provider_post_id = requested
         .as_str()
         .rsplit('/')
@@ -443,7 +475,6 @@ pub fn parse_observation(
     Ok(PublicPost {
         provider_post_id,
         permalink: requested.clone(),
-        embed_html: string_field(&value, "html")?.to_owned(),
         parser_version: PARSER_VERSION,
         relations: Vec::new(),
     })

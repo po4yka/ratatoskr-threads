@@ -20,8 +20,14 @@ How Ratatoskr reads a public Threads post through the approved oEmbed endpoint a
 
 ## Normalized post
 
-- The same evidence, parser version and capture give the same provider identity, permalink, text and embed
-  metadata, availability and relation order.
+- A resolved post has its provider identity, its permalink and its availability. It has no text: the oEmbed
+  answer has no field for one, and Meta permits its `html` only
+  ["to provide front-end views of Threads posts"](https://developers.facebook.com/docs/features-reference/threads-oembed-read).
+- An answer without `html` is refused. The value is not read, not stored outside the raw evidence and not
+  published. The text of a post is absent, never empty and never a guess.
+- A resolution never changes a text that another lane stored for the same post.
+- The same evidence, parser version and capture give the same provider identity, permalink, availability and
+  relation order.
 - A post that this lane creates has `public_resolution` acquisition and `explicit_user_capture` authority. A
   post that already exists keeps its own provenance.
 - Repeated observations converge by the stable provider post ID. Similar text or the same author never merges

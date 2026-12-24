@@ -11,7 +11,9 @@ and stops. Every capability in the binary runs inside this contract.
   that is set, without `RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT`. `check-config` accepts a missing
   `RATATOSKR__STORAGE__DATABASE_URL`, but the service refuses to start without it and exits 1.
 - A limit, such as the number of database connections, must be a positive integer.
-- The operator listener defaults to `127.0.0.1:9084`. An address that is not loopback is refused.
+- The operator listener defaults to `127.0.0.1:9084`. The product listener, which carries the
+  [read routes](read-routes.md), defaults to `127.0.0.1:8101` (`RATATOSKR__API__LISTEN_ADDRESS`). An address
+  that is not loopback is refused for both. No route is on both listeners.
 - An invalid configuration stops the start. One report on standard error, written before any log
   subscriber exists, lists every violation by key and rule. It never shows a supplied value.
 - `check-config` validates without opening a listener. It exits 0 when the configuration is valid and 78
@@ -38,7 +40,7 @@ error envelope.
 
 ## Readiness
 
-- Readiness is 503 until startup is complete, 200 once the listener is bound and the workers run, and 503
+- Readiness is 503 until startup is complete, 200 once both listeners are bound and the workers run, and 503
   again when draining begins or a worker stops.
 - The body lists the checks in a stable order by name: `bus`, `database`, `deletion_acks`, `drain`,
   `resolver`, `startup`. Each check passes, or fails with a reason. The database check appears only when a

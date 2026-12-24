@@ -8,6 +8,8 @@
 4. Resolve public permalinks through supported mechanisms with provenance.
 5. Import user-provided Data Exports safely and support optional separately consented publishing.
 
+Goals 1 and 2 exist in code. The product does not offer them. It offers goals 3 to 5 without publishing.
+
 ## Non-goals
 
 Authoritative native Saved synchronization when no supported endpoint exists, private-content bypass, password/cookie login, hidden API interception, or stealth scraping.

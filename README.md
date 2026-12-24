@@ -1,6 +1,6 @@
 # Ratatoskr Threads
 
-`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. It combines official user-authorized account capabilities with explicit capture of public posts, official public representations, and versioned Data Export imports.
+`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. The product offers two things: capture of a public post by its link, resolved through public oEmbed, and import of a Threads Data Export. A capture keeps the link, the author in it, the time and the availability of the post, and no text, because oEmbed supplies none that may be analysed. The code also holds a connection to an official account and a sync of its own posts and replies. The product does not offer them, and nothing in the service starts them.
 
 > **Status:** implementation plan items 1 through 9 are complete. Item 9 adds explicit media byte-retention decisions, complete owner-deletion enumeration and downstream removal facts, finite public re-resolution guards, and parser-version reprocessing with read-only dry-run fidelity. Not every capability runs in the service yet; see Project status.
 
@@ -21,7 +21,7 @@ Threads does not currently provide Ratatoskr with an authoritative API for enume
 
 ### Official account lane
 
-Where supported by the current Threads API and granted permissions, the connector may handle:
+The product does not offer this lane. Where supported by the current Threads API and granted permissions, the code may handle:
 
 - Threads user identity;
 - the user's own posts and replies;
@@ -47,9 +47,6 @@ Desktop capture follows the same semantics through `ratatoskr-browser-extension`
 
 ## Core responsibilities
 
-- official Threads account connection and capability detection;
-- encrypted token ownership;
-- synchronization of officially available own-account content;
 - explicit public-post captures;
 - canonical URL and short-link resolution;
 - public oEmbed normalization;
@@ -58,7 +55,9 @@ Desktop capture follows the same semantics through `ratatoskr-browser-extension`
 - media and attachment references;
 - upstream availability observations;
 - normalized social-source events;
-- preservation of raw provider records.
+- preservation of raw provider records;
+- read routes for the captured and imported posts and the data exports of a user ([`docs/specs/read-routes.md`](docs/specs/read-routes.md));
+- official account connection, credentials and own-post sync, which exist in code and are not offered.
 
 The service does not use user passwords, server-side browser cookies, hidden bookmark APIs, or stealth automation.
 
@@ -107,6 +106,7 @@ social_source_revisions
 social_analysis_links
 export_runs
 export_records
+library_posts
 tombstones
 outbox_events
 inbox_events
@@ -242,6 +242,8 @@ normalized projection.
 
 ## Official account connection
 
+The product does not offer the connection or the own-post sync. This section describes the code.
+
 Credential requirements:
 
 - OAuth state and callback-user binding;
@@ -361,8 +363,8 @@ Every operation records acquisition method, authority, resolver/parser version, 
 3. Add explicit capture and public oEmbed resolution. ✓
 4. Publish normalized social-source events. ✓
 5. Integrate mobile Share Extensions and browser extension.
-6. Add encrypted official OAuth and capability discovery. ✓ (library)
-7. Add own-account synchronization. ✓ (library)
+6. Add encrypted official OAuth and capability discovery. ✓ (library, not offered)
+7. Add own-account synchronization. ✓ (library, not offered)
 8. Add safe versioned Data Export imports. ✓ (library)
 9. Integrate linked documents with Extractor and analysis with Knowledge.
 
@@ -378,7 +380,10 @@ checkpointed official own-post/reply observations, safe raw-first Data Export re
 retention, privacy deletion, budgeted re-resolution and parser reprocessing.
 
 The service binary runs the browser-capture consumer, the outbox relay, the deletion-acknowledgement
-consumer and the capture resolver. The operator command `reprocess-export` runs parser
+consumer and the capture resolver, and serves the read routes on the product listener. The operator
+command `reprocess-export` runs parser
 reprocessing. OAuth, own-account synchronization, Data Export receipt and import, media retention,
 privacy deletion, re-resolution and Knowledge completion linkage are tested library capabilities
-that nothing in the service starts yet. Provider writes (item 10) remain planned.
+that nothing in the service starts yet. The product offers the Data Export import, so its receipt and
+import still need an entry point in the service. It does not offer OAuth and own-account
+synchronization. Provider writes (item 10) remain planned.
