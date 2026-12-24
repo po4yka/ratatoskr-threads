@@ -3,6 +3,7 @@
 //! cleanly on SIGTERM.
 
 use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,7 @@ async fn spawn_service_on(
     bus_url: &str,
 ) -> Child {
     ensure_edge_provisioning().await;
+    let log = std::fs::File::create(log_path(admin_port)).expect("the log file opens");
     Command::new(BIN)
         .env("RATATOSKR__STORAGE__DATABASE_URL", database_url)
         .env(
@@ -60,10 +62,29 @@ async fn spawn_service_on(
             "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT",
             raw_object_root(),
         )
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(log.try_clone().expect("the log handle clones"))
+        .stderr(log)
         .spawn()
         .expect("the service binary spawns")
+}
+
+/// Where the service with this operator port writes its output.
+fn log_path(admin_port: u16) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("boot-{admin_port}.log"))
+}
+
+/// Fails with the output of the service when its process has ended.
+#[expect(
+    clippy::expect_used,
+    reason = "boot-test helper: a failed step is a failed test"
+)]
+fn assert_running(child: &mut Child, admin_port: u16) {
+    let exited = child.try_wait().expect("the child can be polled");
+    assert!(
+        exited.is_none(),
+        "the service ended with {exited:?}: {}",
+        std::fs::read_to_string(log_path(admin_port)).unwrap_or_default()
+    );
 }
 
 #[expect(
@@ -158,22 +179,7 @@ async fn ready_reaches_200_after_startup() {
     let mut child = spawn_service(&url, port).await;
 
     // Readiness arrives only after connect + schema apply + bind.
-    let deadline = Instant::now() + READY_TIMEOUT;
-    let mut ready_status = None;
-    while Instant::now() < deadline {
-        if let Some((status, _)) = http_get(port, "/health/ready") {
-            ready_status = Some(status);
-            if status == 200 {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert_eq!(
-        ready_status,
-        Some(200),
-        "readiness did not arrive within {READY_TIMEOUT:?}"
-    );
+    wait_for_readiness(&mut child, port, 200, READY_TIMEOUT).await;
 
     let _ = child.kill();
     let _ = child.wait();
@@ -190,13 +196,7 @@ async fn live_metrics_version_answer_200_and_unknown_path_404_while_serving() {
     let mut child = spawn_service(&url, port).await;
 
     // Wait for readiness before probing the rest of the plane.
-    let deadline = Instant::now() + READY_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(http_get(port, "/health/ready"), Some((200, _))) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    wait_for_readiness(&mut child, port, 200, READY_TIMEOUT).await;
 
     let (live_status, live_body) =
         http_get(port, "/health/live").expect("live answers while serving");
@@ -229,13 +229,7 @@ async fn sigterm_exits_0_within_shutdown_bound() {
 
     let mut child = spawn_service(&url, port).await;
 
-    let deadline = Instant::now() + READY_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(http_get(port, "/health/ready"), Some((200, _))) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    wait_for_readiness(&mut child, port, 200, READY_TIMEOUT).await;
 
     send_sigterm(&child);
     let exited = wait_with_timeout(&mut child, SHUTDOWN_TIMEOUT).expect("no spawn error");
@@ -300,12 +294,7 @@ async fn each_listener_serves_only_its_own_routes() {
     let test = TestDatabase::create().await.expect("a fresh test database");
     let (admin, api) = (free_port(), free_port());
     let mut child = spawn_service_on(&test_url(test.name()), admin, api, &nats_url()).await;
-    let started = Instant::now();
-    while started.elapsed() < READY_TIMEOUT
-        && http_get(admin, "/health/ready").is_none_or(|(status, _)| status != 200)
-    {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_readiness(&mut child, admin, 200, READY_TIMEOUT).await;
 
     let (status, body) = http_get(api, "/v1/threads/posts").expect("the product listener answers");
     assert_eq!(status, 401, "{body}");
@@ -394,9 +383,10 @@ impl BrokerProxy {
 }
 
 /// Polls readiness until it answers `status`, and returns the last body.
-async fn wait_for_readiness(port: u16, status: u16, limit: Duration) -> String {
+async fn wait_for_readiness(child: &mut Child, port: u16, status: u16, limit: Duration) -> String {
     let deadline = Instant::now() + limit;
     loop {
+        assert_running(child, port);
         let answer = http_get(port, "/health/ready");
         if let Some((_, body)) = answer.as_ref().filter(|(seen, _)| *seen == status) {
             return body.clone();
@@ -418,10 +408,10 @@ async fn a_lost_bus_withdraws_readiness_and_the_process_recovers_when_it_returns
     let proxy = BrokerProxy::start(&nats_url(), 0).await;
     let (bus_url, bus_port) = (proxy.url(), proxy.address.port());
     let mut child = spawn_service_on(&url, admin, api, &bus_url).await;
-    wait_for_readiness(admin, 200, READY_TIMEOUT).await;
+    wait_for_readiness(&mut child, admin, 200, READY_TIMEOUT).await;
 
     proxy.kill().await;
-    let body = wait_for_readiness(admin, 503, BUS_LOSS_TIMEOUT).await;
+    let body = wait_for_readiness(&mut child, admin, 503, BUS_LOSS_TIMEOUT).await;
     assert!(
         body.contains(
             "{\"name\":\"threads_browser_capture\",\"state\":\"fail\",\"reason\":\"restarting\"}"
@@ -432,7 +422,7 @@ async fn a_lost_bus_withdraws_readiness_and_the_process_recovers_when_it_returns
     assert_eq!(status, 401, "a lost bus does not end the product listener");
 
     let _proxy = BrokerProxy::start(&nats_url(), bus_port).await;
-    wait_for_readiness(admin, 200, READY_TIMEOUT).await;
+    wait_for_readiness(&mut child, admin, 200, READY_TIMEOUT).await;
     assert!(
         child.try_wait().expect("the child can be polled").is_none(),
         "the same process recovered"
@@ -454,8 +444,7 @@ async fn a_service_that_starts_before_the_bus_serves_reads_and_stops_cleanly() {
     let deadline = Instant::now() + READY_TIMEOUT;
     let mut body = String::new();
     while Instant::now() < deadline && !body.contains("disconnected") {
-        let exited = child.try_wait().expect("the child can be polled");
-        assert_eq!(exited, None, "the service runs without the bus");
+        assert_running(&mut child, admin);
         body = http_get(admin, "/health/ready").map_or_else(String::new, |(status, body)| {
             assert_eq!(status, 503, "{body}");
             body
