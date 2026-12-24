@@ -6,11 +6,13 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Utc};
+use ratatoskr_identifiers::{TenantRef, UserId};
 use ratatoskr_threads_archive::browser_capture_command::BrowserCaptureCommand;
 use ratatoskr_threads_archive::browser_capture_inbox::accept;
 use ratatoskr_threads_archive::capture_resolution::{CaptureResolver, ResolverPolicy};
 use ratatoskr_threads_archive::data_export::{DataExportStore, ReceiptOutcome};
 use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
+use ratatoskr_threads_archive::privacy_deletion::{DeletionRequest, DeletionStore, DeletionTarget};
 use ratatoskr_threads_archive::public_resolution::{
     ApprovedOembedClient, PublicResolutionStore, RawObjectStore,
 };
@@ -339,6 +341,83 @@ async fn a_sent_link_without_any_text_gives_a_partial_fact_and_ends_its_operatio
     assert_eq!(terminal.len(), 1, "exactly one terminal report");
     assert_eq!(terminal[0]["payload"]["status"], "succeeded");
     assert_eq!(terminal[0]["payload"]["stage"], "capture_preserved");
+    harness.database.cleanup().await.expect("cleanup");
+}
+
+/// The ID and subject of the newest source fact, and the millisecond in that ID.
+#[expect(clippy::expect_used, reason = "test helper: an unanswered query fails")]
+async fn newest_fact(pool: &PgPool) -> (Uuid, String, u128) {
+    let (id, subject, in_envelope): (Uuid, String, String) = sqlx::query_as(
+        "select message_id, subject, payload ->> 'event_id' from threads_archive.outbox \
+         where subject like 'evt.social.source.%' order by position desc limit 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("reading the newest fact");
+    assert_eq!(in_envelope, id.to_string());
+    assert_eq!(
+        id.get_version_num(),
+        7,
+        "Knowledge reads a time from the ID"
+    );
+    (id, subject, id.as_u128() >> 80)
+}
+
+#[expect(clippy::expect_used, reason = "test helper: an unanswered query fails")]
+async fn database_millis(pool: &PgPool) -> u128 {
+    let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(pool)
+        .await
+        .expect("reading the clock");
+    u128::try_from(now.timestamp_millis()).expect("a time after 1970")
+}
+
+/// Knowledge orders a removal against a capture by the time in the event ID, because the clock of a
+/// browser can be wrong. The commands here come from clocks that are years off in both directions.
+#[tokio::test]
+async fn each_fact_has_a_new_id_with_the_time_of_its_recording() {
+    let harness = harness(vec![FakeReply::Oembed, FakeReply::Oembed]).await;
+    let pool = harness.pool();
+    sqlx::query("update threads_archive.captures set captured_at = '2090-01-01T00:00:00Z'")
+        .execute(pool)
+        .await
+        .expect("the first browser is ahead");
+    let started = database_millis(pool).await;
+    assert_eq!(run_at(&harness, anchor()).await, (1, 1));
+    let (first, subject, captured) = newest_fact(pool).await;
+    assert_eq!(subject, "evt.social.source.captured.v1");
+
+    DeletionStore::new(&harness.database.database)
+        .apply(DeletionRequest {
+            operation_id: Uuid::now_v7(),
+            user_ref: harness.owner,
+            target: DeletionTarget::Capture(harness.capture_id),
+        })
+        .await
+        .expect("the deletion succeeds");
+    let (removal, subject, removed) = newest_fact(pool).await;
+    assert_eq!(subject, "evt.social.source.removed.v1");
+
+    let mut again = threads_command(Uuid::now_v7());
+    again.tenant_id = Some(TenantRef::of_user(UserId(harness.owner)));
+    again
+        .payload
+        .insert("captured_at".to_owned(), "2001-01-01T00:00:00Z".into());
+    let again = BrowserCaptureCommand::parse(&again).expect("the second command is accepted");
+    accepted(&harness.database, &again).await;
+    assert_eq!(run_at(&harness, anchor()).await, (1, 1));
+    let (second, subject, recaptured) = newest_fact(pool).await;
+    let ended = database_millis(pool).await;
+
+    assert_eq!(subject, "evt.social.source.captured.v1");
+    assert!(
+        first < removal && removal < second,
+        "each ID is new and later"
+    );
+    assert!(
+        started <= captured && captured <= removed && removed <= recaptured && recaptured <= ended,
+        "{started} {captured} {removed} {recaptured} {ended}"
+    );
     harness.database.cleanup().await.expect("cleanup");
 }
 
