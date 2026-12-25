@@ -72,7 +72,7 @@ pub(super) async fn only_place_of_its_text(
            and listed.official_text is distinct from target.post_text and not exists ( \
            select 1 from threads_archive.captures other \
            where other.user_ref = target.user_ref and other.capture_id <> target.capture_id \
-             and split_part(other.canonical_url, '/', 6) = listed.provider_post_id \
+             and split_part(other.canonical_url, '/', -1) = listed.provider_post_id \
              and other.post_text = target.post_text) \
            and exists ( \
            select 1 from threads_archive.social_sources source \
@@ -81,7 +81,7 @@ pub(super) async fn only_place_of_its_text(
              and revision.snapshot ->> 'text' = target.post_text) \
          from threads_archive.captures target \
          join threads_archive.library_posts listed on listed.user_ref = target.user_ref \
-           and listed.provider_post_id = split_part(target.canonical_url, '/', 6) \
+           and listed.provider_post_id = split_part(target.canonical_url, '/', -1) \
          where target.capture_id = $1 and target.post_text is not null",
     )
     .bind(capture_id)
@@ -105,7 +105,7 @@ pub(super) async fn with_an_official_text_alone(
            and not exists ( \
              select 1 from threads_archive.captures \
              where user_ref = listed.user_ref and post_text = listed.official_text \
-               and split_part(canonical_url, '/', 6) = listed.provider_post_id) \
+               and split_part(canonical_url, '/', -1) = listed.provider_post_id) \
            and exists ( \
              select 1 from threads_archive.social_source_revisions \
              where social_source_id = source.social_source_id \

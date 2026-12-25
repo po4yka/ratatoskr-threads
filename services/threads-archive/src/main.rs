@@ -22,6 +22,7 @@ use ratatoskr_service_runtime::{BoxError, Component, Readiness, Supervisor, conn
 use secrecy::ExposeSecret as _;
 
 use ratatoskr_threads_archive::account_sync::OwnPosts;
+use ratatoskr_threads_archive::data_export::DataExports;
 use ratatoskr_threads_archive::data_export_reprocessing::{
     ReprocessClassification, ReprocessInput, ReprocessReport, ReprocessingStore,
     SUPPORTED_REPROCESSING_PARSER,
@@ -131,6 +132,30 @@ fn own_posts(config: &Config, database: &Database) -> Result<Option<OwnPosts>, B
         ThreadsApi::official()?,
         RawObjectStore::new(root),
     )))
+}
+
+/// The Data Exports, or `None` when there is no place for their archives.
+fn data_exports(config: &Config, database: &Database) -> Option<DataExports> {
+    let root = config.storage.raw_object_root.as_ref()?;
+    Some(DataExports::new(
+        database.clone(),
+        RawObjectStore::new(root),
+    ))
+}
+
+/// Starts the tasks that need the raw evidence, and returns the Data Exports for their receipt.
+fn spawn_archive_tasks(
+    tasks: &mut Supervisor,
+    own_posts: Option<OwnPosts>,
+    exports: Option<DataExports>,
+) -> Option<DataExports> {
+    spawn_own_posts(tasks, own_posts);
+    let task = Arc::new(exports.clone()?);
+    tasks.spawn("data_exports", move |attempt| {
+        let task = Arc::clone(&task);
+        async move { task.keep_importing(attempt).await }
+    });
+    exports
 }
 
 fn spawn_own_posts(tasks: &mut Supervisor, own_posts: Option<OwnPosts>) {
@@ -492,7 +517,7 @@ async fn tokio_main() -> Result<(), ExitCode> {
     let stop = CancellationToken::new();
     let mut tasks = Supervisor::new(readiness, stop.clone());
     nats::spawn_outbox_upkeep(&mut tasks, &database, config.tombstone.resend_policy());
-    spawn_own_posts(&mut tasks, own_posts);
+    let exports = spawn_archive_tasks(&mut tasks, own_posts, data_exports(&config, &database));
     runtime.mark_startup_complete();
     tracing::info!(
         admin = %config.admin.listen_address,
@@ -505,7 +530,7 @@ async fn tokio_main() -> Result<(), ExitCode> {
         listener,
         product_listener,
         Arc::clone(&runtime),
-        &database,
+        ratatoskr_threads_archive_service::product_router(database.clone(), exports),
         move || metrics_handle.render(),
         stop.clone(),
     );
@@ -578,12 +603,12 @@ async fn bind(
         })
 }
 
-/// Serves the operator plane and the read routes until `stop`, then finishes the open requests.
+/// Serves the operator plane and the product routes until `stop`, then finishes the open requests.
 async fn serve(
     listener: tokio::net::TcpListener,
     product_listener: tokio::net::TcpListener,
     runtime: Arc<RuntimeState>,
-    database: &Database,
+    product: axum::Router,
     render_metrics: impl Fn() -> String + Send + Sync + 'static,
     stop: CancellationToken,
 ) -> Result<(), BoxError> {
@@ -593,7 +618,6 @@ async fn serve(
             .into_future()
     };
     let admin = ratatoskr_threads_archive_service::admin_router(runtime, render_metrics);
-    let product = ratatoskr_threads_archive_service::product_router(database.clone());
     tokio::try_join!(
         serve_one(listener, admin),
         serve_one(product_listener, product)

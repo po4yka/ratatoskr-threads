@@ -8,14 +8,14 @@ Threads' API surface is limited and evolving, and the monolith captured Threads 
 
 Explicit capture, own-account synchronization, and Data Export are implemented.
 `Supported` speaks of the code, not of the product: the product offers `ExplicitCapture`, and
-`OwnAccountSync` when an operator connected the account of the user. A capture
+`OwnAccountSync` when an operator connected the account of the user, and `DataExport` when a directory for the
+archives is configured. A capture
 asks the provider nothing (decision of the owner, 2026-12-25), so `PublicResolution` is not supported and
-stays only because the contract has its method. `DataExport` is library code that a user cannot start, and its entry point waits
-for a decision of the owner.
+stays only because the contract has its method.
 Own-account synchronization asks for `threads_basic` alone, which covers the own posts. Replies need
 another permission and are not read. It never takes a listing for proof of a deletion or of native Saved
-state. Data Export is a bounded, raw-first `threads-export-v1` observation,
-not an assertion that a supplied archive enumerates native Saved state. Legacy import remains
+state. Data Export reads the list of saved posts in an archive that the user uploads. The list says what was saved
+when the export was made, and nothing about native Saved state now. Legacy import remains
 unavailable until its implementation item flips it with a reviewed test change.
 
 | Mode | Status | Wire acquisition methods | Authority ceiling |
@@ -58,13 +58,9 @@ Missing or partial API output is not deletion evidence. A captured post has the 
 
 ## Relations
 
-Relations are directed edges from the referencing post (reply, quote, or repost) to its target, with targets named by stable provider external id — mirroring the published `SocialRelation` shape. Three decisions define it:
-
-1. **Open kind grammar.** The published `SocialRelationKind` token is open on purpose, and the local contract matches it value for value: lowercase letters, digits, and underscores, starting with a letter, at most 32 characters. `reply`, `quote`, and `repost` are modelled today; a well-formed provider edge kind beyond them is preserved as itself, and the `post_relations.relation_kind` CHECK accepts exactly the same grammar so storage cannot force a choice between data loss and misfiling.
-2. **Provider-id targeting.** Targets are always named by the target's stable provider external id, whether or not the target has been resolved into a local source record.
-3. **Unresolved targets survive.** An unavailable parent does not invalidate the child: the edge keeps the provider id and the permalink that the referencing post exposed, and nothing is synthesized.
-
-Storage: `post_relations` names an unresolved target by `target_provider_post_id` and, where the evidence has one, `target_permalink`, so an edge survives without a local `posts` row for its target.
+No lane records relations. The answers of the official API and the Data Exports that the service reads name none, and a
+capture asks the provider nothing. The published `SocialRelation` has a kind from an open grammar and the external id
+of its target. A lane that observes relations adds the storage with them, and keeps a target that is not available.
 
 ## Alignment review: `ratatoskr-social-contracts`
 
@@ -74,8 +70,7 @@ Published social contracts are consumed directly from the exact revision that `C
 |---|---|---|
 | `AcquisitionMethod` (7 closed variants) | one wire method per variant, owned by exactly one `AcquisitionMode`; plus `telegram_capture` | aligned + documented extension |
 | `SavedAuthority` (4 closed variants) | `SavedAuthority` mirror; reachable set equals the vocabulary via mode ceilings; schema CHECKs accept exactly these four | aligned, exhaustive |
-| `SocialRelationKind` (open token grammar) | `post_relations.relation_kind` CHECK with the same grammar | aligned by widening the schema in place |
-| `SocialRelation` (kind + target external id) | `post_relations` (explicit referencing side + kind + target) | aligned; direction made explicit data |
+| `SocialRelation`, `SocialRelationKind` | none | no lane observes relations, so a fact has none |
 | `UpstreamAvailability` (`available`, `unavailable`, `deleted_upstream`) | `available` when a text of the browser, the official API or an export shows the post; `unavailable` for a link without a text | aligned; `unavailable` means not shown to us, and `deleted_upstream` is never sent |
 | `CaptureCompleteness` (`complete`, `partial`) | a fact without a text is `partial` with the warning `social.source.text_not_available`, which is every link that the archive knows no text for; a fact with a text is `complete` | aligned |
 | `SocialFolderMembership` | not applicable | Threads exposes no provider-native saved-folder membership through a supported surface |
@@ -85,11 +80,10 @@ Gaps found and their disposition:
 1. The local acquisition grammar extends the contract grammar with `telegram_capture` — Telegram is a first-class explicit-capture client lane named in AGENTS.md, so dropping or misfiling it would be dishonest. Disposition: propose `TelegramCapture` upstream to `ratatoskr-contracts`, or map it explicitly at event publication (plan item 5); until then the extension stays recorded here and every contract variant remains produced locally by exactly one mode.
 2. The contract's three-value `UpstreamAvailability` cannot express a never-observed local `unknown`. A link without a text is published as `unavailable`, the one value that does not claim that the post can be read or was deleted.
 3. `telegram_capture` remains a local explicit-capture lane absent from the current closed published `AcquisitionMethod` vocabulary. It is not silently relabeled in a social fact; publication for that lane requires an additive contract decision.
-4. Unresolved relation targets are stored explicitly by provider id and optional permalink.
 
 ## Item 9 capability limits
 
 | Capability | Implemented guarantee | Limit |
 |---|---|---|
 | Privacy deletion | owner-bound capture/connection preview and replay-safe apply; typed Knowledge removal propagation | local removal never implies provider deletion or native unsave |
-| Export parser reprocessing | exact parser registry, dry-run/apply fidelity, checkpoints and replay | synthetic/redacted CI fixtures do not prove compatibility with a real protected export |
+| Export parser reprocessing | exact parser registry, dry-run/apply fidelity, checkpoints and replay | synthetic CI fixtures do not prove compatibility with a real protected export |

@@ -213,37 +213,6 @@ comment on constraint posts_saved_authority_check on threads_archive.posts is
     'membership in one.';
 
 -- ---------------------------------------------------------------------------------------------
--- post_relations
--- ---------------------------------------------------------------------------------------------
-
-create table threads_archive.post_relations (
-    relation_id              uuid primary key,
-    referencing_post_id      uuid not null,
-    target_post_id           uuid,
-    target_provider_post_id  text not null,
-    target_permalink         text,
-    relation_kind            text not null,
-    constraint post_relations_referencing_target_kind_key
-        unique (referencing_post_id, target_provider_post_id, relation_kind),
-    constraint post_relations_referencing_post_id_fkey foreign key (referencing_post_id)
-        references threads_archive.posts (post_id),
-    constraint post_relations_target_post_id_fkey foreign key (target_post_id)
-        references threads_archive.posts (post_id),
-    constraint post_relations_relation_kind_check
-        check (relation_kind ~ '^[a-z][a-z0-9_]{0,31}$')
-);
-
-comment on table threads_archive.post_relations is
-    'Directed reply, quote, and repost edges from referencing post to stable target provider identity. '
-    'An unavailable target remains an explicit relation without an invented post.';
-
-comment on constraint post_relations_relation_kind_check on threads_archive.post_relations is
-    'The published social-contract relation-kind grammar: lowercase letters, digits, and '
-    'underscores, starting with a letter, at most 32 characters. reply, quote, and repost are '
-    'the kinds modelled today; a well-formed provider edge kind beyond them is preserved '
-    'losslessly instead of being refused or misfiled.';
-
--- ---------------------------------------------------------------------------------------------
 -- captures
 -- ---------------------------------------------------------------------------------------------
 --
@@ -292,14 +261,14 @@ comment on column threads_archive.captures.post_text is
     'The text of the post as the browser of this owner showed it at captured_at. The device states '
     'it, not the provider, so it counts for this owner only. Null when the capture had none.';
 
--- The captures of one post of one owner. The sixth part of a canonical URL is the post code, which
+-- The captures of one post of one owner. The last part of a canonical URL is the post code, which
 -- is the provider identity of a captured post.
 create index captures_owner_post_idx
-    on threads_archive.captures (user_ref, split_part(canonical_url, '/', 6), captured_at desc);
+    on threads_archive.captures (user_ref, split_part(canonical_url, '/', -1), captured_at desc);
 
 -- The texts among them, so that the newest one is found without a sort.
 create index captures_owner_text_idx
-    on threads_archive.captures (user_ref, split_part(canonical_url, '/', 6), captured_at desc)
+    on threads_archive.captures (user_ref, split_part(canonical_url, '/', -1), captured_at desc)
     where post_text is not null;
 
 comment on constraint captures_acquisition_method_check on threads_archive.captures is
@@ -384,20 +353,56 @@ create table threads_archive.export_runs (
     parser_version      text        not null,
     outcome             text        not null,
     records_processed   bigint      not null default 0,
-    warnings_summary    text,
+    warnings            text[]      not null default '{}',
+    failure             text,
     completeness_report jsonb,
     started_at          timestamptz not null default now(),
     finished_at         timestamptz,
+    next_portion_at     timestamptz,
     constraint export_runs_user_archive_hash_key unique (user_ref, archive_hash),
     constraint export_runs_outcome_check
-        check (outcome in ('running', 'completed', 'completed_with_warnings', 'failed'))
+        check (outcome in ('running', 'completed', 'completed_with_warnings', 'failed')),
+    constraint export_runs_a_failure_names_its_reason_check
+        check ((outcome = 'failed') = (failure is not null))
 );
 
 create index export_runs_owner_idx
     on threads_archive.export_runs (user_ref, started_at desc, run_id desc);
 
+-- The archives that still have to be imported, the oldest first.
+create index export_runs_running_idx on threads_archive.export_runs (started_at, run_id)
+    where outcome = 'running';
+
 comment on table threads_archive.export_runs is
-    'One restartable parse/reconcile pass over an imported archive, with its completeness evidence.';
+    'One archive of one owner, and the import of it with its completeness evidence. The same archive '
+    'again is the same run.';
+comment on column threads_archive.export_runs.failure is
+    'The closed code of a failed import. Each one has a message that tells the user what to do.';
+comment on column threads_archive.export_runs.next_portion_at is
+    'When the next few posts of this owner may be published. Every finished run of an owner has the '
+    'same time, so a second export does not double the cost.';
+
+-- ---------------------------------------------------------------------------------------------
+-- export_operations
+-- ---------------------------------------------------------------------------------------------
+--
+-- The Platform operations that delivered an archive. Each one gets one terminal report, also when
+-- the archive was already there.
+
+create table threads_archive.export_operations (
+    operation_id uuid        primary key,
+    run_id       uuid        not null,
+    received_at  timestamptz not null default now(),
+    reported_at  timestamptz,
+    constraint export_operations_run_id_fkey foreign key (run_id)
+        references threads_archive.export_runs (run_id)
+);
+
+create index export_operations_unreported_idx on threads_archive.export_operations (run_id)
+    where reported_at is null;
+
+comment on table threads_archive.export_operations is
+    'Which import each Platform operation waits for, and when its end was reported.';
 
 -- ---------------------------------------------------------------------------------------------
 -- export_records
@@ -443,7 +448,7 @@ create table threads_archive.library_posts (
     data_export_id   uuid,
     export_text      text,
     exported_at      timestamptz,
-    relations        jsonb       not null default '[]',
+    export_saved_at  timestamptz,
     account_id       uuid,
     official_text    text,
     official_at      timestamptz,
@@ -457,7 +462,9 @@ create table threads_archive.library_posts (
     constraint library_posts_official_evidence_names_its_account
         check ((account_id is null) = (official_at is null)
                and (account_id is not null
-                    or (official_text is null and published_at is null and not publish_due)))
+                    or (official_text is null and published_at is null))),
+    constraint library_posts_only_an_observation_waits_for_publication
+        check (not publish_due or account_id is not null or data_export_id is not null)
 );
 
 create index library_posts_account_idx on threads_archive.library_posts (account_id)
@@ -468,6 +475,11 @@ create index library_posts_publish_due_idx
     on threads_archive.library_posts (account_id, published_at desc nulls last, source_id)
     where publish_due;
 
+-- The posts of data exports whose fact still has to go, the last saved first.
+create index library_posts_export_due_idx
+    on threads_archive.library_posts (user_ref, export_saved_at desc nulls last, source_id)
+    where publish_due and data_export_id is not null;
+
 create index library_posts_owner_idx
     on threads_archive.library_posts (user_ref, collected_at desc, source_id desc);
 
@@ -477,9 +489,12 @@ comment on table threads_archive.library_posts is
 comment on column threads_archive.library_posts.data_export_id is
     'The first data export of this owner that named the post; null without one.';
 comment on column threads_archive.library_posts.export_text is
-    'The text from the data exports of this owner. It wins over the text of a capture.';
+    'The text from the data exports of this owner. Between it and the text of a capture, the newer one wins.';
 comment on column threads_archive.library_posts.exported_at is
-    'When the newest data export of this owner that named the post was received.';
+    'The time of the export that gave export_text, else of the newest one that named the post. It is the '
+    'time of the last save in that export, because the file does not say when it was made.';
+comment on column threads_archive.library_posts.export_saved_at is
+    'When the owner saved the post at Threads, as the newest data export says.';
 comment on column threads_archive.library_posts.account_id is
     'The connected account of this owner that published the post, as the official API said.';
 comment on column threads_archive.library_posts.official_text is
@@ -487,9 +502,8 @@ comment on column threads_archive.library_posts.official_text is
 comment on column threads_archive.library_posts.official_at is
     'When the official API first gave this text and this publication time.';
 comment on column threads_archive.library_posts.publish_due is
-    'The official evidence is stored and its fact was not queued yet: each run queues a few.';
-comment on column threads_archive.library_posts.relations is
-    'The relations that this owner''s captures and data exports observed, never those of another owner.';
+    'Evidence of the official API or of a data export is stored and its fact was not queued yet: each '
+    'hour queues a few.';
 
 -- ---------------------------------------------------------------------------------------------
 -- outbox

@@ -6,7 +6,7 @@ and identities below, whatever the calling code does.
 ## Definition
 
 - `schema.sql` is the only definition. An empty database gets exactly the tables in that file, all inside
-  `threads_archive`: accounts and credentials, posts and relations, captures, export runs and records, raw
+  `threads_archive`: accounts and credentials, posts, captures, export runs with their operations and records, raw
   objects, the posts that each owner collected, the outbox and inbox, and the lifecycle tables for deletion,
   blob work and reprocessing.
 - The service applies it at startup in one transaction under an advisory lock. A second application changes
@@ -31,31 +31,30 @@ and identities below, whatever the calling code does.
 - `post_text` holds the text that the browser of the owner showed. Only a `browser_extension` capture can have
   one.
 
-## Posts and relations
+## Posts
 
 - `posts` is shared between owners and holds no text. Each text is in a row of its owner.
 - A post revision references one post and one immutable raw object, with the parser version and the
   observation time.
-- A relation has a referencing post, a required target provider ID, an optional permalink and an optional
-  local target post, so an unresolved target needs no placeholder post.
-- The relation kind has 1 to 32 characters: lowercase letters, digits and underscores, starting with a
-  letter. `mention` is accepted. An uppercase letter, an empty string and a 33-character token are refused.
 
 ## Collected posts
 
 - `library_posts` holds each captured, imported or own post of an owner once, by provider identity, under its
   `social_source_id`. The capture, the import or the listing of the own posts writes it in its own transaction.
 - `collected_at` and `source_id` order the list and never change after the insert.
-- The official text, the export text and the relations of the row are the evidence of that owner alone. A row
-  with an official text names its account.
+- The official text and the export text of the row are the evidence of that owner alone. A row
+  with an official text names its account. Only a row of an account or of an export can wait for its fact.
 
 ## Export runs
 
 - A run holds the owner, the archive digest and blob reference, the byte length, the detected and parser
   versions, the outcome (`running`, `completed`, `completed_with_warnings` or `failed`), the record count, the
-  warnings and the completeness report.
+  warnings, the code of a failure and the completeness report. Only a failed run has such a code, and it always
+  has one.
 - One owner has at most one run per archive digest. Two owners can hold runs for identical bytes.
-- Unknown sections link to the raw archive. A failed run needs no post, relation or capture.
+- `export_operations` names the run of each Platform operation that brought the archive, and the time of its report.
+  An operation belongs to one run.
+- A file that is not read links to the raw archive. A failed run needs no post and no capture.
 
 ## Lifecycle state
 

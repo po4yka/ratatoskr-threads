@@ -10,9 +10,11 @@ and stops. Every capability in the binary runs inside this contract.
 - Two required values have no default. The configuration is invalid without `RATATOSKR__BUS__URL`. `check-config` accepts a missing
   `RATATOSKR__STORAGE__DATABASE_URL`, but the service refuses to start without it and exits 1.
 - The keys of the [Threads app](official-oauth.md#configuration) are optional and belong together.
+- `RATATOSKR__STORAGE__RAW_OBJECT_ROOT` is optional. Without it the service takes no Data Export and reads no own
+  posts.
 - A limit, such as the number of database connections, must be a positive integer.
 - The operator listener defaults to `127.0.0.1:9084`. The product listener, which carries the
-  [read routes](read-routes.md), defaults to `127.0.0.1:8101` (`RATATOSKR__API__LISTEN_ADDRESS`). An address
+  [read routes](read-routes.md) and the [receipt of Data Exports](data-export-import.md#receipt), defaults to `127.0.0.1:8101` (`RATATOSKR__API__LISTEN_ADDRESS`). An address
   that is not loopback is refused for both. No route is on both listeners.
 - An invalid configuration stops the start. One report on standard error, written before any log
   subscriber exists, lists every violation by key and rule. It never shows a supplied value.
@@ -53,6 +55,7 @@ error envelope.
 | `outbox` | the relay | `starting`, `restarting`, `stopped`, `publish_failed` |
 | `outbox_upkeep` | the task that queues removals again and deletes old rows | `starting`, `restarting`, `stopped` |
 | `own_posts` | the task that reads the [own posts](own-account-sync.md), when an app is configured | `starting`, `restarting`, `stopped` |
+| `data_exports` | the task that [imports the Data Exports](data-export-import.md), when `RATATOSKR__STORAGE__RAW_OBJECT_ROOT` is set | `starting`, `restarting`, `stopped` |
 | `threads_browser_capture`, `ratatoskr_threads_deletion_acks` | the consumer of the durable with that name | `starting`, `restarting`, `stopped`, `message_overdue` |
 
 - The checks `outbox`, `threads_browser_capture` and `ratatoskr_threads_deletion_acks` appear with the first
@@ -69,7 +72,7 @@ The relay, the consumers, the inbox, the supervision and the readiness come from
 
 - A task that stops logs its error, fails its check and starts again in the same process, after 1 second at
   first and at most 30 seconds. The process does not exit for it.
-- The service starts without the broker and tries to connect until it succeeds. Until then it serves the read
+- The service starts without the broker and tries to connect until it succeeds. Until then it serves the product
   routes, and `/health/ready` is 503.
 - A consumer whose durable is missing or differs from its specification stays down, and starts when Edge
   corrects the durable. The service never creates or changes a durable.

@@ -393,9 +393,10 @@ impl<'a> CaptureStore<'a> {
         let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
         let permalink = request.canonical_url().as_str();
         let method = request.acquisition_method().wire_value();
-        let post_id = library::ensure_post(&mut transaction, permalink, method)
-            .await
-            .map_err(PersistenceError::Query)?;
+        let post_id =
+            library::ensure_post(&mut transaction, permalink, method, "explicit_user_capture")
+                .await
+                .map_err(PersistenceError::Query)?;
         let inserted: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
             "insert into threads_archive.captures \
              (capture_id, user_ref, idempotency_key, canonical_url, original_url, \

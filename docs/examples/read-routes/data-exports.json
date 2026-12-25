@@ -7,19 +7,17 @@
         "export_only": 1,
         "matched": 0,
         "not_comparable": 0,
-        "warnings": [
-          "unknown_export_sections_preserved"
-        ]
+        "warnings": []
       },
       "data_export_id": "01991000-0000-7000-8000-0000000000e1",
       "failure": null,
       "received_at": "2026-08-17T05:30:00Z",
       "records": {
         "posts": 1,
-        "processed": 3
+        "processed": 1
       },
-      "size_bytes": 395,
-      "state": "completed_with_warnings"
+      "size_bytes": 513,
+      "state": "completed"
     }
   ],
   "next_cursor": null

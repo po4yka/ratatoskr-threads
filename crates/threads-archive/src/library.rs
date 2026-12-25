@@ -6,12 +6,13 @@
 
 use chrono::{DateTime, Utc};
 use ratatoskr_identifiers::WireTimestamp;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::data_export::CompletenessReport;
+use crate::data_export::saved_posts::SavedPost;
 use crate::database::{Database, PersistenceError};
 use crate::permalink::CanonicalizedUrl;
 use crate::publishing::{source_identity, timestamp};
@@ -39,15 +40,6 @@ pub struct Page<T> {
     pub items: Vec<T>,
     /// The key of the last row when at least one more row follows.
     pub next: Option<PageKey>,
-}
-
-/// One relation of a post, with the member names of the published fact.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct PostRelation {
-    /// The provider's relation kind, such as `reply` or `quote`.
-    pub relation_kind: String,
-    /// The provider identity of the post that this one refers to.
-    pub target_post_id: String,
 }
 
 /// How a post came into the archive, and what that proves.
@@ -108,8 +100,8 @@ pub struct Post {
     pub facts: PostFacts,
     /// The whole text, as plain text.
     pub text: Option<String>,
-    /// The relations that the evidence of the owner names.
-    pub relations: Vec<PostRelation>,
+    /// Always empty: no lane records relations yet.
+    pub relations: [(); 0],
 }
 
 /// What an import stored from one data export.
@@ -117,7 +109,7 @@ pub struct Post {
 pub struct ExportRecords {
     /// Distinct posts.
     pub posts: usize,
-    /// All records: posts, relations and the files that no parser reads.
+    /// All records: posts, and what gave no post or no text.
     pub processed: i64,
 }
 
@@ -169,16 +161,14 @@ macro_rules! from_row {
     };
 }
 
-pub(crate) use from_row;
-
 /// What the evidence of one owner says about one post.
 #[derive(Debug)]
 pub(crate) struct OwnerEvidence {
     pub(crate) source_id: Uuid,
-    /// When the newest data export that named the post was received.
+    pub(crate) permalink: String,
+    /// The time of the data export that gave the text, else of the newest one that named the post.
     pub(crate) exported_at: Option<DateTime<Utc>>,
     pub(crate) export_text: Option<String>,
-    pub(crate) relations: Json<Vec<PostRelation>>,
     /// The newest text that a browser of the owner showed, and its time.
     pub(crate) shown_text: Option<String>,
     pub(crate) shown_at: Option<DateTime<Utc>>,
@@ -193,9 +183,9 @@ pub(crate) struct OwnerEvidence {
 
 from_row!(OwnerEvidence {
     source_id,
+    permalink,
     exported_at,
     export_text,
-    relations,
     shown_text,
     shown_at,
     official_at,
@@ -205,37 +195,40 @@ from_row!(OwnerEvidence {
     saved_at
 });
 
-/// The shared record of the captured post at `permalink`. A new one says only that somebody saved
-/// the post: no text, no state, and never whose browser showed what.
+/// The shared record of the saved post at `permalink`. A new one says only that somebody saved the
+/// post: no text, no state, and never who.
 pub(crate) async fn ensure_post(
     connection: &mut PgConnection,
     permalink: &str,
     acquisition_method: &str,
+    saved_authority: &str,
 ) -> Result<Uuid, sqlx::Error> {
     sqlx::query(
         "insert into threads_archive.posts \
          (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, \
           upstream_status) \
-         values ($1, split_part($2, '/', 6), $2, 'post', $3, 'explicit_user_capture', 'unknown') \
+         values ($1, split_part($2, '/', -1), $2, 'post', $3, $4, 'unknown') \
          on conflict do nothing",
     )
     .bind(Uuid::now_v7())
     .bind(permalink)
     .bind(acquisition_method)
+    .bind(saved_authority)
     .execute(&mut *connection)
     .await?;
     // An author can take a new handle, so the code of the post decides, not the whole address.
     sqlx::query_scalar(
         "select post_id from threads_archive.posts \
-         where provider_post_id = split_part($1, '/', 6) or permalink = $1 \
-         order by provider_post_id = split_part($1, '/', 6) desc limit 1",
+         where provider_post_id = split_part($1, '/', -1) or permalink = $1 \
+         order by provider_post_id = split_part($1, '/', -1) desc limit 1",
     )
     .bind(permalink)
     .fetch_one(connection)
     .await
 }
 
-/// Adds a new capture to the posts of its owner. A post that is already there keeps its place.
+/// Adds a new capture to the posts of its owner. A post that is already there keeps its place, and
+/// an address with the handle replaces one without it.
 pub(crate) async fn insert_captured(
     connection: &mut PgConnection,
     capture_id: Uuid,
@@ -247,10 +240,12 @@ pub(crate) async fn insert_captured(
     .fetch_one(&mut *connection)
     .await?;
     sqlx::query(
-        "insert into threads_archive.library_posts \
+        "insert into threads_archive.library_posts as known \
          (source_id, user_ref, provider_post_id, permalink, collected_at) \
-         select $1, user_ref, split_part(canonical_url, '/', 6), canonical_url, captured_at \
-         from threads_archive.captures where capture_id = $2 on conflict do nothing",
+         select $1, user_ref, split_part(canonical_url, '/', -1), canonical_url, captured_at \
+         from threads_archive.captures where capture_id = $2 \
+         on conflict (user_ref, provider_post_id) do update set permalink = excluded.permalink \
+         where split_part(known.permalink, '/', 4) = 't'",
     )
     .bind(source_identity(owner, &permalink))
     .bind(capture_id)
@@ -259,70 +254,65 @@ pub(crate) async fn insert_captured(
     Ok(())
 }
 
-/// Adds a post of a data export to the posts of its owner.
+/// Adds a post of a data export to the posts of its owner, and marks it for publication when it says
+/// something new. `exported_at` is the time of that export.
 ///
-/// A post that is already there keeps its place and its first data export. A text of this export
-/// replaces an older one, and nothing that this export leaves out is removed.
+/// A post that is already there keeps its place and its first data export. A text replaces that of
+/// an older export and never that of a newer one, and nothing that this export leaves out is removed.
+/// Returns whether the post now has the time of this export, which then stands behind its fact.
 pub(crate) async fn insert_imported(
     connection: &mut PgConnection,
     owner: Uuid,
     run_id: Uuid,
-    post: &crate::data_export::ExportPost,
-    relations: &[PostRelation],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    exported_at: DateTime<Utc>,
+    post: &SavedPost,
+) -> Result<bool, sqlx::Error> {
+    // `known` is the row that is there, and `newer` says whether this export gives its text.
+    let shown: bool = sqlx::query_scalar(
         "insert into threads_archive.library_posts as known \
-         (source_id, user_ref, provider_post_id, permalink, collected_at, data_export_id, export_text, \
-          exported_at) \
-         select $1, user_ref, $2, $3, started_at, run_id, $4, started_at \
-         from threads_archive.export_runs where run_id = $5 \
+         (source_id, user_ref, provider_post_id, permalink, collected_at, data_export_id, \
+          export_text, exported_at, export_saved_at, publish_due) \
+         select $1, $2, $3, $4, started_at, run_id, $5, $6, $7, true \
+         from threads_archive.export_runs where run_id = $8 \
          on conflict (user_ref, provider_post_id) do update set \
+         permalink = case when split_part(known.permalink, '/', 4) = 't' \
+           then excluded.permalink else known.permalink end, \
          data_export_id = coalesce(known.data_export_id, excluded.data_export_id), \
-         export_text = coalesce(excluded.export_text, known.export_text), \
-         exported_at = greatest(excluded.exported_at, known.exported_at)",
+         export_saved_at = greatest(known.export_saved_at, excluded.export_saved_at), \
+         (export_text, exported_at, publish_due) = ( \
+           select case when newer then excluded.export_text else known.export_text end, \
+             case when newer then excluded.exported_at \
+                  when known.export_text is not null then known.exported_at \
+                  else greatest(known.exported_at, excluded.exported_at) end, \
+             known.publish_due \
+               or (newer and known.export_text is distinct from excluded.export_text) \
+           from (select excluded.export_text is not null \
+             and (known.export_text is null or excluded.exported_at >= known.exported_at) \
+             as newer) judged) \
+         returning exported_at = $6",
     )
     .bind(source_identity(owner, &post.permalink))
-    .bind(&post.provider_post_id)
-    .bind(&post.permalink)
-    .bind(post.text.as_deref().filter(|text| !text.trim().is_empty()))
-    .bind(run_id)
-    .execute(&mut *connection)
-    .await?;
-    add_relations(connection, owner, &post.provider_post_id, relations).await
-}
-
-/// Adds the relations of one observation of the owner to those already known.
-pub(crate) async fn add_relations(
-    connection: &mut PgConnection,
-    owner: Uuid,
-    provider_post_id: &str,
-    relations: &[PostRelation],
-) -> Result<(), sqlx::Error> {
-    if relations.is_empty() {
-        return Ok(());
-    }
-    sqlx::query(
-        "update threads_archive.library_posts set relations = \
-           (select jsonb_agg(distinct relation) from jsonb_array_elements(relations || $3) relation) \
-         where user_ref = $1 and provider_post_id = $2",
-    )
     .bind(owner)
-    .bind(provider_post_id)
-    .bind(Json(relations))
-    .execute(connection)
+    .bind(&post.code)
+    .bind(&post.permalink)
+    .bind(&post.text)
+    .bind(exported_at)
+    .bind(post.saved_at)
+    .bind(run_id)
+    .fetch_one(connection)
     .await?;
-    Ok(())
+    Ok(shown)
 }
 
-/// Reads what the evidence of `owner` says about a post, with the relations in one fixed order. The
-/// lock on the row makes two publications of one post follow each other.
+/// Reads what the evidence of `owner` says about a post. The lock on the row makes two
+/// publications of one post follow each other.
 pub(crate) async fn owner_evidence(
     connection: &mut PgConnection,
     owner: Uuid,
     provider_post_id: &str,
 ) -> Result<Option<OwnerEvidence>, sqlx::Error> {
-    let evidence: Option<OwnerEvidence> = sqlx::query_as(
-        "select p.source_id, p.exported_at, p.export_text, p.relations, \
+    sqlx::query_as(
+        "select p.source_id, p.permalink, p.exported_at, p.export_text, \
                 p.official_at, p.official_text, p.published_at, \
                 shown.post_text as shown_text, shown.captured_at as shown_at, \
                 saved.acquisition_method as saved_method, saved.captured_at as saved_at \
@@ -330,24 +320,20 @@ pub(crate) async fn owner_evidence(
          left join lateral ( \
            select post_text, captured_at from threads_archive.captures \
            where user_ref = p.user_ref \
-             and split_part(canonical_url, '/', 6) = p.provider_post_id \
+             and split_part(canonical_url, '/', -1) = p.provider_post_id \
              and post_text is not null \
            order by captured_at desc, capture_id desc limit 1) shown on true \
          left join lateral ( \
            select acquisition_method, captured_at from threads_archive.captures \
            where user_ref = p.user_ref \
-             and split_part(canonical_url, '/', 6) = p.provider_post_id \
+             and split_part(canonical_url, '/', -1) = p.provider_post_id \
            order by captured_at desc, capture_id desc limit 1) saved on true \
          where p.user_ref = $1 and p.provider_post_id = $2 for update of p",
     )
     .bind(owner)
     .bind(provider_post_id)
     .fetch_optional(connection)
-    .await?;
-    Ok(evidence.map(|mut evidence| {
-        evidence.relations.0.sort_unstable();
-        evidence
-    }))
+    .await
 }
 
 /// Whether the owner holds an archived post through anything but the excluded capture or account:
@@ -386,10 +372,10 @@ pub(crate) async fn holding_of_capture(
         "select listed.data_export_id is not null or listed.account_id is not null or exists ( \
            select 1 from threads_archive.captures other \
            where other.user_ref = target.user_ref and other.capture_id <> target.capture_id \
-             and split_part(other.canonical_url, '/', 6) = listed.provider_post_id) \
+             and split_part(other.canonical_url, '/', -1) = listed.provider_post_id) \
          from threads_archive.captures target \
          join threads_archive.library_posts listed on listed.user_ref = target.user_ref \
-           and listed.provider_post_id = split_part(target.canonical_url, '/', 6) \
+           and listed.provider_post_id = split_part(target.canonical_url, '/', -1) \
          where target.capture_id = $1",
     )
     .bind(capture_id)
@@ -407,7 +393,7 @@ pub(crate) async fn remove_captured(
         sqlx::query(
             "delete from threads_archive.library_posts listed using threads_archive.captures target \
              where target.capture_id = $1 and listed.user_ref = target.user_ref \
-               and listed.provider_post_id = split_part(target.canonical_url, '/', 6)",
+               and listed.provider_post_id = split_part(target.canonical_url, '/', -1)",
         )
         .bind(capture_id)
         .execute(connection)
@@ -431,14 +417,15 @@ pub(crate) async fn insert_official(
           official_at, published_at, publish_due) \
          values ($1, $2, $3, $4, now(), $5, $6, now(), $7, true) \
          on conflict (user_ref, provider_post_id) do update set \
-         account_id = excluded.account_id, \
+         account_id = excluded.account_id, permalink = excluded.permalink, \
          official_text = coalesce(excluded.official_text, known.official_text), \
          official_at = excluded.official_at, published_at = excluded.published_at, \
          publish_due = true \
          where known.account_id is distinct from excluded.account_id \
             or known.official_text is distinct from \
                coalesce(excluded.official_text, known.official_text) \
-            or known.published_at is distinct from excluded.published_at",
+            or known.published_at is distinct from excluded.published_at \
+            or split_part(known.permalink, '/', 4) = 't'",
     )
     .bind(source_identity(owner, post.permalink.as_str()))
     .bind(owner)
@@ -463,9 +450,10 @@ pub(crate) async fn remove_official(
          where account_id = $1 and data_export_id is null and not exists ( \
            select 1 from threads_archive.captures \
            where user_ref = listed.user_ref \
-             and split_part(canonical_url, '/', 6) = listed.provider_post_id)",
+             and split_part(canonical_url, '/', -1) = listed.provider_post_id)",
         "update threads_archive.library_posts set account_id = null, official_text = null, \
-         official_at = null, published_at = null, publish_due = false where account_id = $1",
+         official_at = null, published_at = null, \
+         publish_due = publish_due and data_export_id is not null where account_id = $1",
     ] {
         sqlx::query(statement)
             .bind(account_id)
@@ -480,7 +468,6 @@ struct PostRow {
     permalink: String,
     collected_at: DateTime<Utc>,
     data_export_id: Option<Uuid>,
-    relations: Json<Vec<PostRelation>>,
     method: String,
     saved_authority: String,
     text: Option<String>,
@@ -492,7 +479,6 @@ from_row!(PostRow {
     permalink,
     collected_at,
     data_export_id,
-    relations,
     method,
     saved_authority,
     text,
@@ -505,7 +491,8 @@ struct ExportRow {
     started_at: DateTime<Utc>,
     archive_byte_size: i64,
     records_processed: i64,
-    warnings_summary: Option<String>,
+    warnings: Vec<String>,
+    failure: Option<String>,
     completeness_report: Option<Json<CompletenessReport>>,
 }
 
@@ -515,15 +502,16 @@ from_row!(ExportRow {
     started_at,
     archive_byte_size,
     records_processed,
-    warnings_summary,
+    warnings,
+    failure,
     completeness_report
 });
 
-// Text and relations come from the owner's own row, never from the shared posts table.
+// The text comes from the owner's own row, never from the shared posts table.
 macro_rules! post_query {
     ($text:literal, $rest:literal) => {
         concat!(
-            "select p.source_id, p.permalink, p.collected_at, p.data_export_id, p.relations,
+            "select p.source_id, p.permalink, p.collected_at, p.data_export_id,
                     case when p.account_id is not null then 'official_api'
                          else coalesce(c.acquisition_method, 'data_export') end as method,
                     case when p.account_id is not null then 'authoritative_platform_state'
@@ -536,13 +524,13 @@ macro_rules! post_query {
                  select acquisition_method, saved_authority
                  from threads_archive.captures
                  where user_ref = p.user_ref
-                   and split_part(canonical_url, '/', 6) = p.provider_post_id
+                   and split_part(canonical_url, '/', -1) = p.provider_post_id
                  order by captured_at desc, capture_id desc limit 1) c on true
              left join lateral (
                  select post_text, captured_at
                  from threads_archive.captures
                  where user_ref = p.user_ref
-                   and split_part(canonical_url, '/', 6) = p.provider_post_id
+                   and split_part(canonical_url, '/', -1) = p.provider_post_id
                    and post_text is not null
                  order by captured_at desc, capture_id desc limit 1) shown on true ",
             $rest
@@ -554,7 +542,7 @@ macro_rules! export_query {
     ($rest:literal) => {
         concat!(
             "select run_id, outcome, started_at, archive_byte_size, records_processed,
-                    warnings_summary, completeness_report
+                    warnings, failure, completeness_report
              from threads_archive.export_runs ",
             $rest
         )
@@ -564,7 +552,9 @@ macro_rules! export_query {
 /// One page of posts: owner, instant and identifier of the last key, row limit, excerpt length.
 /// The coalesced bounds keep the row comparison an index condition on the first page too.
 pub const POSTS_PAGE_QUERY: &str = post_query!(
-    "left(coalesce(p.official_text, p.export_text, shown.post_text), $5)",
+    "left(coalesce(p.official_text,
+                   case when shown.captured_at > p.exported_at then shown.post_text end,
+                   p.export_text, shown.post_text), $5)",
     "where p.user_ref = $1
        and (p.collected_at, p.source_id)
            < (coalesce($2, 'infinity'::timestamptz),
@@ -603,7 +593,7 @@ impl Database {
             .await
             .map_err(PersistenceError::Query)?;
         page(rows, limit, PostRow::key, |row| {
-            let (facts, excerpt, _) = row.into_parts()?;
+            let (facts, excerpt) = row.into_parts()?;
             Ok(ListedPost { facts, excerpt })
         })
     }
@@ -619,7 +609,9 @@ impl Database {
         source_id: Uuid,
     ) -> Result<Option<Post>, PersistenceError> {
         let row: Option<PostRow> = sqlx::query_as(post_query!(
-            "coalesce(p.official_text, p.export_text, shown.post_text)",
+            "coalesce(p.official_text,
+                      case when shown.captured_at > p.exported_at then shown.post_text end,
+                      p.export_text, shown.post_text)",
             "where p.source_id = $1 and p.user_ref = $2"
         ))
         .bind(source_id)
@@ -628,11 +620,11 @@ impl Database {
         .await
         .map_err(PersistenceError::Query)?;
         row.map(|row| {
-            let (facts, text, relations) = row.into_parts()?;
+            let (facts, text) = row.into_parts()?;
             Ok(Post {
                 facts,
                 text,
-                relations,
+                relations: [],
             })
         })
         .transpose()
@@ -715,10 +707,7 @@ impl PostRow {
         }
     }
 
-    fn into_parts(
-        mut self,
-    ) -> Result<(PostFacts, Option<String>, Vec<PostRelation>), PersistenceError> {
-        self.relations.0.sort_unstable();
+    fn into_parts(self) -> Result<(PostFacts, Option<String>), PersistenceError> {
         let facts = PostFacts {
             source_id: self.source_id,
             author: author(&self.permalink),
@@ -738,7 +727,7 @@ impl PostRow {
                 observed_at: self.shown_at.map(wire).transpose()?,
             },
         };
-        Ok((facts, self.text, self.relations.0))
+        Ok((facts, self.text))
     }
 }
 
@@ -751,18 +740,13 @@ impl ExportRow {
     }
 
     fn into_export(self) -> Result<DataExport, PersistenceError> {
-        let (failure, warnings) = if self.outcome == "failed" {
-            (self.warnings_summary, None)
-        } else {
-            (None, self.warnings_summary)
-        };
         let report = self.completeness_report.map(|report| report.0);
         Ok(DataExport {
             data_export_id: self.run_id,
             state: self.outcome,
             received_at: wire(self.started_at)?,
             size_bytes: self.archive_byte_size,
-            failure,
+            failure: self.failure,
             records: report.as_ref().map(|report| ExportRecords {
                 posts: report.export_identities,
                 processed: self.records_processed,
@@ -772,7 +756,7 @@ impl ExportRow {
                 export_only: report.export_only,
                 capture_only: report.capture_only,
                 not_comparable: report.non_comparable_captures,
-                warnings: warnings.into_iter().collect(),
+                warnings: self.warnings,
                 disclaimer: EXPORT_DISCLAIMER,
             }),
         })

@@ -17,7 +17,7 @@ RATATOSKR__BUS__NKEY_SEED_PATH=/etc/ratatoskr/threads.nkey
 RATATOSKR__TOMBSTONE__RESEND_AFTER_SECONDS=600
 RATATOSKR__TOMBSTONE__RESEND_CAP_SECONDS=21600
 
-# The directory of the raw evidence: the answers of the official Threads API. The service writes only here. Create it first: docs/specs/operator-example.md.
+# The directory of the raw evidence: the answers of the official Threads API and the uploaded Data Exports, up to 512 MiB each. The service writes only here. Without it the service takes no Data Export and reads no own posts. Create it first: docs/specs/operator-example.md.
 RATATOSKR__STORAGE__RAW_OBJECT_ROOT=/mnt/nvme/ratatoskr/blobs/ratatoskr-threads
 
 # The registered app of the official Threads API, for the own posts of a connected account. All four keys, or none. Without them the service reads no own posts. Both files are root:ratatoskr-threads 0440. The first holds the secret of the app, the second 64 hexadecimal digits from `openssl rand -hex 32`. The service refuses to start when the second one is missing. docs/specs/official-oauth.md says what Meta needs, and docs/specs/operator-example.md how to connect an account.

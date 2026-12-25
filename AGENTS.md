@@ -156,9 +156,9 @@ state. Telegram is an explicit-capture client, like a share target or the browse
 15. Write only to `threads_archive`, with no foreign key to another schema. The persistence
     vocabulary is these tables, no more and no fewer; a schema change updates this list: `accounts`,
     `credentials`, `credential_audit`, `account_sync_checkpoints`, `raw_objects`,
-    `posts`, `post_revisions`, `post_relations`, `captures`,
+    `posts`, `post_revisions`, `captures`,
     `social_sources`, `social_source_revisions`, `social_analysis_links`, `export_runs`,
-    `export_records`, `library_posts`, `outbox`, `inbox`, `deletion_operations`,
+    `export_operations`, `export_records`, `library_posts`, `outbox`, `inbox`, `deletion_operations`,
     `deletion_effects`, `local_source_removals`, `blob_deletion_tasks`,
     `export_reprocessing_runs`, `export_reprocessing_items`.
 16. Keep private text, notes and raw archives out of logs, and names, text and URLs out of metrics.

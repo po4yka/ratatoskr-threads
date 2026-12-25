@@ -84,7 +84,6 @@ threads_archive.credentials
 threads_archive.account_capabilities
 threads_archive.posts
 threads_archive.post_revisions
-threads_archive.post_relations
 threads_archive.captures
 threads_archive.data_exports
 threads_archive.import_runs
@@ -137,8 +136,7 @@ It does not prove:
 ## 6. Official account lane
 
 An operator connects the account of a user with a command, and the service reads the own posts. The behaviour is in
-[`official-oauth`](specs/official-oauth.md) and [`own-account-sync`](specs/own-account-sync.md). The entry point of
-the Data Export import waits for a decision of the owner.
+[`official-oauth`](specs/official-oauth.md) and [`own-account-sync`](specs/own-account-sync.md).
 
 ```mermaid
 sequenceDiagram
@@ -188,7 +186,7 @@ media references
 
 ### 7.1. Relations
 
-Threads relationships are explicit edges:
+No lane observes relations today. Threads relationships are explicit edges:
 
 ```text
 reply_to
@@ -298,6 +296,9 @@ Local media storage is policy-driven and allowed only through supported provider
 Media passes MIME, size, decompression, and hash validation before BlobStore persistence.
 
 ## 12. Data Export architecture
+
+What runs today is in [`data-export-import`](specs/data-export-import.md): one list, the saved posts, is read out of the
+stored archive, and nothing is extracted.
 
 ### 12.1. Raw-first pipeline
 

@@ -1,13 +1,11 @@
 # Developing Ratatoskr Threads
 
 > Status: Active development
-> Last reviewed: 2026-12-23
+> Last reviewed: 2026-12-25
 
-Implementation plan items 1 through 9 are implemented. Item 8 provides owner-scoped immutable
-archive receipts, safe bounded ZIP inspection/extraction, deterministic `threads-export-v1`
-projection and relations, unknown-section retention, replay-safe reconciliation, and persisted
-owner-scoped completeness evidence. An export's absence never changes a capture or becomes a
-deletion/native-Saved assertion. Item 9 adds owner deletion, Knowledge
+Implementation plan items 1 through 9 are implemented. Item 8 receives a Data Export, stores it, and imports its list of
+saved posts ([`docs/specs/data-export-import.md`](docs/specs/data-export-import.md)). What an export leaves out never
+changes a capture. Item 9 adds owner deletion, Knowledge
 removal propagation, and restartable parser reprocessing.
 `README.md` (Project status) says which of these the service binary runs.
 
@@ -90,8 +88,8 @@ A deployment starts from `deploy/systemd/threads.conf.example`, a systemd `Envir
 Parser reprocessing is an explicit operator command:
 
 ```bash
-ratatoskr-threads-archive reprocess-export dry-run --owner UUID --run-id UUID --parser threads-export-v1-parser-1
-ratatoskr-threads-archive reprocess-export apply --owner UUID --run-id UUID --parser threads-export-v1-parser-1 --operation-id UUID
+ratatoskr-threads-archive reprocess-export dry-run --owner UUID --run-id UUID --parser meta-saved-threads-parser-1
+ratatoskr-threads-archive reprocess-export apply --owner UUID --run-id UUID --parser meta-saved-threads-parser-1 --operation-id UUID
 ```
 
 The command writes one newline-terminated JSON document to stdout, diagnostics only to stderr, and

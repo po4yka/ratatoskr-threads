@@ -298,16 +298,48 @@ fn an_input_over_the_length_cap_is_refused_naming_the_length_rule() {
     assert_eq!(refusal(&long), PermalinkError::TooLong(2049));
 }
 
+/// A Data Export names a post only by its code. Without a request to Threads nobody knows the handle.
 #[test]
-fn the_t_short_form_is_refused_as_unsupported_at_intake() {
-    let error = refusal("https://www.threads.net/t/AbC123");
-    assert_eq!(error, PermalinkError::ShortFormUnsupported);
-    let message = error.to_string();
-    assert!(
-        message.contains("unsupported at intake") && message.contains("request to Threads"),
-        "the short-form refusal must state that resolution belongs to the \
-         missing request to Threads: {message}"
-    );
+fn the_short_form_keeps_the_code_and_names_no_handle() {
+    for variant in [
+        "https://www.threads.com/t/AbC-1_x",
+        "http://threads.net:443/t/AbC-1_x/?igsh=x#top",
+        "https://THREADS.COM/t/AbC-1_x",
+    ] {
+        let canonicalized = try_canonicalize(variant).expect("the short form is a post");
+        assert_eq!(
+            canonicalized.permalink().as_str(),
+            "https://www.threads.net/t/AbC-1_x",
+            "{variant}"
+        );
+        assert_eq!(canonicalized.original(), variant);
+    }
+}
+
+#[test]
+fn both_forms_of_an_address_give_one_code() {
+    for address in [
+        "https://www.threads.net/@user/post/AbC123",
+        "https://www.threads.com/t/AbC123",
+    ] {
+        let canonicalized = try_canonicalize(address).expect("a post");
+        assert_eq!(canonicalized.permalink().code(), "AbC123");
+    }
+}
+
+#[test]
+fn a_short_form_without_one_valid_code_is_refused() {
+    for (address, error) in [
+        ("https://threads.com/t/", PermalinkError::PostCodeGrammar),
+        ("https://threads.com/t", PermalinkError::PathShape),
+        ("https://threads.com/t/a/b", PermalinkError::PostCodeGrammar),
+        (
+            &*format!("https://threads.com/t/{}", "c".repeat(129)),
+            PermalinkError::PostCodeGrammar,
+        ),
+    ] {
+        assert_eq!(refusal(address), error, "{address}");
+    }
 }
 
 #[test]

@@ -308,8 +308,7 @@ async fn plan_capture(
     if !library::held_elsewhere(transaction, owner, post_id, Some(capture_id), None).await? {
         return Ok(());
     }
-    let (posts, revisions, raw_objects, relations, sources, source_revisions, analysis_links): (
-        i64,
+    let (posts, revisions, raw_objects, sources, source_revisions, analysis_links): (
         i64,
         i64,
         i64,
@@ -325,8 +324,6 @@ async fn plan_capture(
            (select count(*) from threads_archive.post_revisions join target using (post_id)), \
            (select count(distinct raw_object_id) from threads_archive.post_revisions \
             join target using (post_id)), \
-           (select count(*) from threads_archive.post_relations relation join target \
-            on target.post_id in (relation.referencing_post_id, relation.target_post_id)), \
            (select count(*) from source), \
            (select count(*) from threads_archive.social_source_revisions \
             join source using (social_source_id)), \
@@ -342,7 +339,6 @@ async fn plan_capture(
         (OwnedDataClass::Posts, posts),
         (OwnedDataClass::PostRevisions, revisions),
         (OwnedDataClass::RawObjects, raw_objects),
-        (OwnedDataClass::PostRelations, relations),
         (OwnedDataClass::SocialSources, sources),
         (OwnedDataClass::RawObjectBlob, raw_objects),
     ] {
@@ -381,7 +377,7 @@ async fn plan_connection(
            select data_export_id is not null or exists ( \
              select 1 from threads_archive.captures \
              where user_ref = own.user_ref \
-               and split_part(canonical_url, '/', 6) = own.provider_post_id) as kept \
+               and split_part(canonical_url, '/', -1) = own.provider_post_id) as kept \
            from threads_archive.library_posts own where account_id = $1) \
          select \
            (select count(*) from threads_archive.accounts where account_id = $1), \
@@ -569,14 +565,6 @@ async fn remove_unreferenced_post(
     if captures > 0 || sources > 0 || listed > 0 {
         return Ok(());
     }
-    sqlx::query(
-        "delete from threads_archive.post_relations \
-         where referencing_post_id = $1 or target_post_id = $1",
-    )
-    .bind(post_id)
-    .execute(&mut **transaction)
-    .await
-    .map_err(PersistenceError::Query)?;
     let raw_ids: Vec<Uuid> = sqlx::query_scalar(
         "select raw_object_id from threads_archive.post_revisions where post_id = $1",
     )
@@ -661,6 +649,8 @@ pub enum OwnedDataClass {
     DeletionEffects,
     /// `threads_archive.deletion_operations`.
     DeletionOperations,
+    /// `threads_archive.export_operations`.
+    ExportOperations,
     /// `threads_archive.export_records`.
     ExportRecords,
     /// `threads_archive.export_reprocessing_items`.
@@ -677,8 +667,6 @@ pub enum OwnedDataClass {
     LocalSourceRemovals,
     /// `threads_archive.outbox`.
     Outbox,
-    /// `threads_archive.post_relations`.
-    PostRelations,
     /// `threads_archive.post_revisions`.
     PostRevisions,
     /// `threads_archive.posts`.

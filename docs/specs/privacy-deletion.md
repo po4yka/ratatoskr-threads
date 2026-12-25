@@ -19,14 +19,14 @@ about it. The library implements this; the service has no route or command for i
 - A preview returns the plan that an apply would use and changes no database, blob or outbox state.
 - The report holds the counts of rows and blobs per class. It never holds content, URLs, notes, usernames or
   token material.
-- Planned: when the last holding goes, count the posts, revisions, relations, sources and blobs that go
+- Planned: when the last holding goes, count the posts, revisions, sources and blobs that go
   with it. The report shows 0 for them today, and it lists the credential audit as retained although a
   connection deletion removes it.
 
 ## Capture
 
 - The deletion removes the capture with its note and its text.
-- The post, its relations and raw evidence stay while another capture, an official connection or
+- The post and its raw evidence stay while another capture, an official connection or
   another owner's source needs them.
 - When the owner has no other capture, official connection or Data Export for the source, the source, its revisions and its
   Knowledge links go, and one [`social.source.removed.v1`](social-source-publishing.md#local-removal) commits.

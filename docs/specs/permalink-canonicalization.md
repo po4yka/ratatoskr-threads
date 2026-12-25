@@ -1,11 +1,11 @@
 # Permalink canonicalization
 
-Which Threads URLs explicit capture accepts, and the one canonical permalink that each gives.
+Which addresses of a Threads post a capture and a Data Export may name, and the one canonical permalink that each gives.
 Canonicalization works on text only: it makes no network request and does not guess or repair.
 
-## Accepted form
+## Accepted forms
 
-`<scheme>://<host>/@<handle>/post/<code>`, where:
+`<scheme>://<host>/@<handle>/post/<code>` and `<scheme>://<host>/t/<code>`, where:
 
 - the scheme is `http` or `https`;
 - the host is `threads.net`, `www.threads.net`, `threads.com` or `www.threads.com`, in any letter case;
@@ -16,7 +16,11 @@ Canonicalization works on text only: it makes no network request and does not gu
 
 ## Canonical value
 
-- Every accepted form gives `https://www.threads.net/@<handle>/post/<code>`.
+- The first form gives `https://www.threads.net/@<handle>/post/<code>`, and the second one
+  `https://www.threads.net/t/<code>`. Only a request to Threads could tell the handle of the second one.
+- The code alone is the identity of a post, so both forms are one post for its owner, with one `source_id`. The
+  library shows the address with the handle as soon as a capture, an export or the official API of that owner gave
+  one.
 - The handle becomes lowercase, so its letter case never changes identity. The post code keeps its case,
   so two codes that differ only in case are two posts.
 - The port, the query, the fragment and trailing slashes are dropped. The query and the fragment are not
@@ -34,6 +38,5 @@ Every other input fails with a typed error that names the first broken rule, and
 | ASCII, percent-encoding | a non-ASCII character or a `%` in the authority, the handle or the path |
 | Port | any port except `80` and `443` |
 | Host | another host, or a subdomain of an accepted one |
-| Short form | `/t/<code>`, which only a request to Threads could resolve |
-| Path shape | a profile URL, or no `/post/` segment |
+| Path shape | a profile URL, or neither `/post/` nor `/t/` before the code |
 | Handle or post code | empty, too long (31 or 129 characters) or a character outside the grammar |

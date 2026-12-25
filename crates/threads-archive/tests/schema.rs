@@ -20,6 +20,7 @@ const DECLARED_TABLES: [&str; 23] = [
     "credential_audit",
     "deletion_effects",
     "deletion_operations",
+    "export_operations",
     "export_records",
     "export_reprocessing_items",
     "export_reprocessing_runs",
@@ -28,7 +29,6 @@ const DECLARED_TABLES: [&str; 23] = [
     "library_posts",
     "local_source_removals",
     "outbox",
-    "post_relations",
     "post_revisions",
     "posts",
     "raw_objects",
@@ -51,10 +51,6 @@ const INSERT_POST: &str = "insert into threads_archive.posts \
      (post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
      values ($1, $2, 'post', $3, $4, 'active')";
 
-const INSERT_RELATION: &str = "insert into threads_archive.post_relations \
-     (relation_id, referencing_post_id, target_post_id, target_provider_post_id, target_permalink, relation_kind) \
-     values ($1, $2, $3, $4, $5, $6)";
-
 const ACQUISITIONS: [&str; 8] = [
     "official_api",
     "share_extension",
@@ -72,33 +68,6 @@ const AUTHORITIES: [&str; 4] = [
     "authoritative_platform_state",
     "legacy_observation",
 ];
-
-/// Insert one minimal post row and return its id.
-#[expect(
-    clippy::expect_used,
-    reason = "integration-test helper outside any single test fn: an unanswered post insert is the failure"
-)]
-async fn insert_post(
-    pool: &sqlx::PgPool,
-    permalink: &str,
-    acquisition_method: &str,
-    saved_authority: &str,
-) -> Uuid {
-    let post_id = Uuid::now_v7();
-    let inserted = sqlx::query(INSERT_POST)
-        .bind(post_id)
-        .bind(permalink)
-        .bind(acquisition_method)
-        .bind(saved_authority)
-        .execute(pool)
-        .await
-        .expect("the marker post inserts");
-    assert!(
-        inserted.rows_affected() == 1,
-        "the marker post must insert exactly one row"
-    );
-    post_id
-}
 
 #[expect(
     clippy::expect_used,
@@ -478,88 +447,6 @@ async fn the_former_unknown_authority_value_is_refused() {
         error.to_string().contains("captures_saved_authority_check"),
         "the named CHECK constraint must reject it: {error}"
     );
-
-    test.cleanup().await.expect("cleanup must drop");
-}
-
-#[tokio::test]
-async fn a_well_formed_relation_kind_beyond_the_documented_three_is_accepted() {
-    let test = TestDatabase::create().await.expect("a fresh test database");
-    let pool = test.database.pool();
-
-    let parent = insert_post(
-        pool,
-        "https://www.threads.net/@example/post/parent",
-        "public_resolution",
-        "explicit_user_capture",
-    )
-    .await;
-    let child = insert_post(
-        pool,
-        "https://www.threads.net/@example/post/child",
-        "share_extension",
-        "explicit_user_capture",
-    )
-    .await;
-
-    let inserted = sqlx::query(INSERT_RELATION)
-        .bind(Uuid::now_v7())
-        .bind(child)
-        .bind(parent)
-        .bind("parent-provider")
-        .bind(Option::<String>::None)
-        .bind("mention")
-        .execute(pool)
-        .await;
-    assert!(
-        inserted.is_ok(),
-        "a well-formed kind beyond the documented three must be accepted: {:?}",
-        inserted.err().map(|e| e.to_string())
-    );
-
-    test.cleanup().await.expect("cleanup must drop");
-}
-
-#[tokio::test]
-async fn a_malformed_relation_kind_is_refused_by_named_check() {
-    let test = TestDatabase::create().await.expect("a fresh test database");
-    let pool = test.database.pool();
-
-    let parent = insert_post(
-        pool,
-        "https://www.threads.net/@example/post/parent",
-        "share_extension",
-        "explicit_user_capture",
-    )
-    .await;
-    let child = insert_post(
-        pool,
-        "https://www.threads.net/@example/post/child",
-        "share_extension",
-        "explicit_user_capture",
-    )
-    .await;
-
-    let too_long = format!("{}{}", "a", "b".repeat(32));
-    for malformed in ["Mention", "", "1mention", "_mention", too_long.as_str()] {
-        let refused = sqlx::query(INSERT_RELATION)
-            .bind(Uuid::now_v7())
-            .bind(child)
-            .bind(parent)
-            .bind("parent-provider")
-            .bind(Option::<String>::None)
-            .bind(malformed)
-            .execute(pool)
-            .await;
-        let error = refused.expect_err("a malformed relation kind must be refused");
-        assert!(
-            error
-                .as_database_error()
-                .map(|database| database.constraint())
-                .is_some_and(|constraint| constraint == Some("post_relations_relation_kind_check")),
-            "the named CHECK constraint must reject {malformed:?}: {error}"
-        );
-    }
 
     test.cleanup().await.expect("cleanup must drop");
 }

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::Database;
 use crate::oauth::{AccountStore, ConnectionError, Grant, StoredGrant};
-use crate::publishing::{self, Cause, PublishError};
+use crate::publishing;
 use crate::raw_objects::{RawObjectError, RawObjectStore};
 use crate::threads_api::{ApiError, OwnPost, PostsPage, ThreadsApi, parse_page};
 
@@ -397,33 +397,11 @@ impl OwnPosts {
         let Some(owner) = connected_owner(&mut transaction, account_id).await? else {
             return Ok(false);
         };
-        let said = publishing::publish(&mut transaction, owner, post_id, Cause::Post, None).await;
-        match said {
-            Ok(_) => {
-                published(&mut transaction, listed).await?;
-                transaction.commit().await?;
-                Ok(true)
-            }
-            Err(PublishError::Persistence(error)) => Err(error.into()),
-            // A post that no fact can carry would otherwise take a place in every portion.
-            Err(error) => {
-                tracing::error!(%error, "an own post cannot be published");
-                transaction.rollback().await?;
-                published(&mut *self.database.pool().acquire().await?, listed).await?;
-                Ok(false)
-            }
-        }
+        Ok(
+            publishing::publish_waiting(&self.database, transaction, owner, listed, post_id)
+                .await?,
+        )
     }
-}
-
-async fn published(connection: &mut PgConnection, listed: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "update threads_archive.library_posts set publish_due = false where source_id = $1",
-    )
-    .bind(listed)
-    .execute(connection)
-    .await?;
-    Ok(())
 }
 
 /// The owner of an account that is still connected. The lock holds off its deletion and its

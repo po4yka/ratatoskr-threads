@@ -27,7 +27,7 @@ without a professional profile works, and that the listing answers for a private
 | `RATATOSKR__THREADS_APP__APP_SECRET_PATH` | the absolute path of the file with its secret |
 | `RATATOSKR__THREADS_APP__REDIRECT_URI` | the registered address: `https://`, without a query and a fragment |
 | `RATATOSKR__THREADS_APP__TOKEN_KEY_PATH` | the absolute path of the file with the key of the stored tokens: 64 hexadecimal digits |
-| `RATATOSKR__STORAGE__RAW_OBJECT_ROOT` | the absolute path of the directory for the answers of the API |
+| `RATATOSKR__STORAGE__RAW_OBJECT_ROOT` | the absolute path of the directory for the answers of the API and the archives of Data Exports |
 
 - When one of the first four keys is set, all five are required. Without the four, nothing can be connected and nothing is
   read.

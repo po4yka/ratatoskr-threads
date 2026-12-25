@@ -1,4 +1,5 @@
-//! The read routes below `/v1/threads`, which Edge proxies unchanged.
+//! The read routes below `/v1/threads`, which Edge proxies unchanged, and the refusals of every
+//! product route.
 //!
 //! Edge authenticates the user and names them in `x-ratatoskr-user-id`. The listener is loopback
 //! only, so the header is trusted. Every answer is `no-store`, and every refusal is a contract
@@ -18,6 +19,8 @@ use ratatoskr_identifiers::SafeMessage;
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::receipt;
+use ratatoskr_threads_archive::data_export::DataExports;
 use ratatoskr_threads_archive::library::{DataExport, ListedPost, Page, PageKey, Post};
 use ratatoskr_threads_archive::{Database, PersistenceError};
 
@@ -33,10 +36,10 @@ const EXPORTS_CURSOR: u8 = b'e';
 type Parameters = Result<Query<Vec<(String, String)>>, QueryRejection>;
 type Identifier = Result<Path<Uuid>, PathRejection>;
 
-/// Builds the product listener's router: the read routes and nothing else.
-///
-/// The listener has no command, so nothing but these routes answers, also outside the prefix.
-pub fn product_router(database: Database) -> Router {
+/// Builds the router of the product listener: the read routes, and the receipt of Data Exports when
+/// there is a place for their archives. Nothing else answers, also outside the prefix.
+pub fn product_router(database: Database, exports: Option<DataExports>) -> Router {
+    let receipt = exports.map_or_else(Router::new, receipt::router);
     Router::new()
         .route(&format!("{PREFIX}/posts"), get(posts))
         .route(&format!("{PREFIX}/posts/{{source_id}}"), get(post))
@@ -45,6 +48,7 @@ pub fn product_router(database: Database) -> Router {
             &format!("{PREFIX}/data-exports/{{data_export_id}}"),
             get(data_export),
         )
+        .merge(receipt)
         .fallback(async || Refusal::NoRoute)
         .method_not_allowed_fallback(async || Refusal::MethodNotAllowed)
         .layer(middleware::map_response(no_store))
@@ -120,7 +124,7 @@ async fn data_export(
 }
 
 /// The user that Edge names, exactly once.
-fn caller(headers: &HeaderMap) -> Result<Uuid, Refusal> {
+pub(crate) fn caller(headers: &HeaderMap) -> Result<Uuid, Refusal> {
     let mut values = headers.get_all(USER_HEADER).iter();
     let value = values.next().ok_or(Refusal::Unauthenticated)?;
     if values.next().is_some() {
@@ -188,13 +192,19 @@ fn decode_cursor(kind: u8, value: &str) -> Option<PageKey> {
 
 /// Why a request got no document.
 #[derive(Debug, Clone, Copy)]
-enum Refusal {
+pub(crate) enum Refusal {
     Unauthenticated,
     Invalid,
     NoPost,
     NoDataExport,
     NoRoute,
     MethodNotAllowed,
+    /// The body of a delivery did not arrive.
+    Incomplete,
+    /// An archive is not the declared one.
+    Differs,
+    OperationTaken,
+    TooLarge,
     Unavailable,
 }
 
@@ -218,7 +228,7 @@ impl Refusal {
             Self::Invalid => (
                 StatusCode::BAD_REQUEST,
                 "threads.request.invalid",
-                "A parameter is unknown or outside its rule.",
+                "A parameter or a header is outside its rule.",
             ),
             Self::NoPost => (
                 StatusCode::NOT_FOUND,
@@ -238,7 +248,27 @@ impl Refusal {
             Self::MethodNotAllowed => (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "threads.request.method_not_allowed",
-                "The route answers GET only.",
+                "The route does not answer this method.",
+            ),
+            Self::Incomplete => (
+                StatusCode::REQUEST_TIMEOUT,
+                "threads.data_export.incomplete",
+                "The archive did not arrive.",
+            ),
+            Self::Differs => (
+                StatusCode::BAD_REQUEST,
+                "threads.data_export.differs",
+                "The archive has another size or digest than declared.",
+            ),
+            Self::OperationTaken => (
+                StatusCode::CONFLICT,
+                "threads.data_export.operation_taken",
+                "The operation belongs to another archive.",
+            ),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "threads.data_export.too_large",
+                "The archive is larger than 512 MiB.",
             ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -252,7 +282,7 @@ impl Refusal {
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let (status, code, message) = self.parts();
-        let retryable = matches!(self, Self::Unavailable);
+        let retryable = matches!(self, Self::Unavailable | Self::Incomplete);
         match (ErrorCode::parse(code), SafeMessage::parse(message)) {
             (Ok(code), Ok(message)) => {
                 let envelope = ErrorEnvelope::new(code, message, retryable);

@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// The one supported export-version/parser-version pair.
-pub const SUPPORTED_REPROCESSING_PARSER: &str = "threads-export-v1-parser-1";
+pub const SUPPORTED_REPROCESSING_PARSER: &str = "meta-saved-threads-parser-1";
 /// The one detected Data Export format version supported by that parser.
-pub const SUPPORTED_REPROCESSING_EXPORT: &str = "threads-export-v1";
+pub const SUPPORTED_REPROCESSING_EXPORT: &str = "meta-saved-threads";
 
 /// Retained immutable export evidence required before reprocessing.
 #[derive(Debug, Clone, Copy)]
