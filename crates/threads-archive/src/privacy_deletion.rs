@@ -368,7 +368,7 @@ async fn plan_connection(
     effects: &mut [DeletionEffectCount],
     account_id: Uuid,
 ) -> Result<(), PrivacyDeletionError> {
-    let (accounts, budgets, checkpoints, credentials, audit, posts, shared_posts): (
+    let (accounts, checkpoints, credentials, audit, posts, kept, raw_objects): (
         i64,
         i64,
         i64,
@@ -377,16 +377,20 @@ async fn plan_connection(
         i64,
         i64,
     ) = sqlx::query_as(
-        "select \
+        "with listed as ( \
+           select data_export_id is not null or exists ( \
+             select 1 from threads_archive.captures \
+             where user_ref = own.user_ref \
+               and split_part(canonical_url, '/', 6) = own.provider_post_id) as kept \
+           from threads_archive.library_posts own where account_id = $1) \
+         select \
            (select count(*) from threads_archive.accounts where account_id = $1), \
-           (select count(*) from threads_archive.account_budgets where account_id = $1), \
            (select count(*) from threads_archive.account_sync_checkpoints where account_id = $1), \
            (select count(*) from threads_archive.credentials where account_id = $1), \
            (select count(*) from threads_archive.credential_audit where account_id = $1), \
-           (select count(*) from threads_archive.posts where account_id = $1), \
-           (select count(*) from threads_archive.posts post where post.account_id = $1 \
-            and exists (select 1 from threads_archive.captures capture \
-              where capture.post_id = post.post_id))",
+           (select count(*) from listed), \
+           (select count(*) from listed where kept), \
+           (select count(*) from threads_archive.raw_objects where account_id = $1)",
     )
     .bind(account_id)
     .fetch_one(&mut **transaction)
@@ -394,21 +398,20 @@ async fn plan_connection(
     .map_err(PersistenceError::Query)?;
     for (class, count) in [
         (OwnedDataClass::Accounts, accounts),
-        (OwnedDataClass::AccountBudgets, budgets),
         (OwnedDataClass::AccountSyncCheckpoints, checkpoints),
         (OwnedDataClass::Credentials, credentials),
         (OwnedDataClass::CredentialAudit, audit),
         (OwnedDataClass::Posts, posts),
+        (OwnedDataClass::LibraryPosts, posts),
+        (OwnedDataClass::RawObjects, raw_objects),
+        (OwnedDataClass::RawObjectBlob, raw_objects),
     ] {
         set_count(effects, class, count);
     }
-    if shared_posts > 0 {
-        set_effect(
-            effects,
-            OwnedDataClass::Posts,
-            DeletionAction::RetainShared,
-            shared_posts,
-        );
+    if kept > 0 {
+        for class in [OwnedDataClass::Posts, OwnedDataClass::LibraryPosts] {
+            set_effect(effects, class, DeletionAction::RetainShared, kept);
+        }
     }
     Ok(())
 }
@@ -469,42 +472,80 @@ async fn apply_target_rows(
             remove_unreferenced_post(transaction, request.operation_id, post_id).await?;
         }
         DeletionTarget::Connection(account_id) => {
-            let post_ids: Vec<Uuid> = sqlx::query_scalar(
-                "select post_id from threads_archive.posts where account_id = $1 order by post_id",
-            )
-            .bind(account_id)
-            .fetch_all(&mut **transaction)
-            .await
-            .map_err(PersistenceError::Query)?;
-            for post_id in &post_ids {
-                source::remove_unheld(transaction, request, *post_id).await?;
-            }
-            // The text belongs to the owner of the account, and the row can outlive the connection.
-            sqlx::query(
-                "update threads_archive.posts set account_id = null, text_content = null \
-                 where account_id = $1",
-            )
+            remove_connection(transaction, request, account_id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn remove_connection(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request: DeletionRequest,
+    account_id: Uuid,
+) -> Result<(), PrivacyDeletionError> {
+    let post_ids: Vec<Uuid> = sqlx::query_scalar(
+        "select post_id from threads_archive.library_posts \
+         join threads_archive.posts using (provider_post_id) \
+         where account_id = $1 order by post_id",
+    )
+    .bind(account_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(PersistenceError::Query)?;
+    for post_id in &post_ids {
+        source::remove_unheld(transaction, request, *post_id).await?;
+    }
+    let forget = source::with_an_official_text_alone(transaction, account_id).await?;
+    library::remove_official(transaction, account_id)
+        .await
+        .map_err(PersistenceError::Query)?;
+    remove_answers(transaction, request.operation_id, account_id).await?;
+    for statement in [
+        "delete from threads_archive.credentials where account_id = $1",
+        "delete from threads_archive.credential_audit where account_id = $1",
+        "delete from threads_archive.account_sync_checkpoints where account_id = $1",
+        "delete from threads_archive.accounts where account_id = $1",
+    ] {
+        sqlx::query(statement)
             .bind(account_id)
             .execute(&mut **transaction)
             .await
             .map_err(PersistenceError::Query)?;
-            for statement in [
-                "delete from threads_archive.credentials where account_id = $1",
-                "delete from threads_archive.credential_audit where account_id = $1",
-                "delete from threads_archive.account_budgets where account_id = $1",
-                "delete from threads_archive.account_sync_checkpoints where account_id = $1",
-                "delete from threads_archive.accounts where account_id = $1",
-            ] {
-                sqlx::query(statement)
-                    .bind(account_id)
-                    .execute(&mut **transaction)
-                    .await
-                    .map_err(PersistenceError::Query)?;
-            }
-            for post_id in post_ids {
-                remove_unreferenced_post(transaction, request.operation_id, post_id).await?;
-            }
-        }
+    }
+    for post_id in forget {
+        source::forget_text(transaction, request, post_id).await?;
+    }
+    for post_id in post_ids {
+        remove_unreferenced_post(transaction, request.operation_id, post_id).await?;
+    }
+    Ok(())
+}
+
+/// Deletes the answers that the token of an account got. They hold the texts of its owner, so they
+/// go also when a post of them stays.
+async fn remove_answers(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operation_id: Uuid,
+    account_id: Uuid,
+) -> Result<(), PrivacyDeletionError> {
+    sqlx::query(
+        "delete from threads_archive.post_revisions revision using threads_archive.raw_objects raw \
+         where raw.raw_object_id = revision.raw_object_id and raw.account_id = $1",
+    )
+    .bind(account_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(PersistenceError::Query)?;
+    let blobs: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "delete from threads_archive.raw_objects where account_id = $1 \
+         returning blob_ref, content_hash",
+    )
+    .bind(account_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(PersistenceError::Query)?;
+    for (blob_ref, content_hash) in blobs {
+        schedule_blob_task(transaction, operation_id, blob_ref, content_hash).await?;
     }
     Ok(())
 }
@@ -514,17 +555,18 @@ async fn remove_unreferenced_post(
     operation_id: Uuid,
     post_id: Uuid,
 ) -> Result<(), PrivacyDeletionError> {
-    let (captures, sources, official): (i64, i64, i64) = sqlx::query_as(
+    let (captures, sources, listed): (i64, i64, i64) = sqlx::query_as(
         "select \
            (select count(*) from threads_archive.captures where post_id = $1), \
            (select count(*) from threads_archive.social_sources where post_id = $1), \
-           (select count(*) from threads_archive.posts where post_id = $1 and account_id is not null)",
+           (select count(*) from threads_archive.library_posts \
+            join threads_archive.posts using (provider_post_id) where post_id = $1)",
     )
     .bind(post_id)
     .fetch_one(&mut **transaction)
     .await
     .map_err(PersistenceError::Query)?;
-    if captures > 0 || sources > 0 || official > 0 {
+    if captures > 0 || sources > 0 || listed > 0 {
         return Ok(());
     }
     sqlx::query(
@@ -603,8 +645,6 @@ async fn schedule_blob_task(
 /// One Threads-owned database table or service-owned `BlobStore` reference class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OwnedDataClass {
-    /// `threads_archive.account_budgets`.
-    AccountBudgets,
     /// `threads_archive.account_sync_checkpoints`.
     AccountSyncCheckpoints,
     /// `threads_archive.accounts`.

@@ -33,8 +33,7 @@ and identities below, whatever the calling code does.
 
 ## Posts and relations
 
-- `posts.text_content` holds only a text of the official API. A text of a capture or a Data Export stays in the
-  row of its owner.
+- `posts` is shared between owners and holds no text. Each text is in a row of its owner.
 - A post revision references one post and one immutable raw object, with the parser version and the
   observation time.
 - A relation has a referencing post, a required target provider ID, an optional permalink and an optional
@@ -44,11 +43,11 @@ and identities below, whatever the calling code does.
 
 ## Collected posts
 
-- `library_posts` holds each captured or imported post of an owner once, by provider identity, under its
-  `social_source_id`. The capture or the import writes it in its own transaction.
+- `library_posts` holds each captured, imported or own post of an owner once, by provider identity, under its
+  `social_source_id`. The capture, the import or the listing of the own posts writes it in its own transaction.
 - `collected_at` and `source_id` order the list and never change after the insert.
-- The export text and the relations of the row are the evidence of that owner alone. `posts` is shared
-  between owners.
+- The official text, the export text and the relations of the row are the evidence of that owner alone. A row
+  with an official text names its account.
 
 ## Export runs
 

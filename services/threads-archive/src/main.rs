@@ -21,14 +21,18 @@ use std::time::Duration;
 use ratatoskr_service_runtime::{BoxError, Component, Readiness, Supervisor, connect_when_up};
 use secrecy::ExposeSecret as _;
 
+use ratatoskr_threads_archive::account_sync::OwnPosts;
 use ratatoskr_threads_archive::data_export_reprocessing::{
     ReprocessClassification, ReprocessInput, ReprocessReport, ReprocessingStore,
     SUPPORTED_REPROCESSING_PARSER,
 };
 use ratatoskr_threads_archive::nats;
+use ratatoskr_threads_archive::oauth::AccountStore;
+use ratatoskr_threads_archive::raw_objects::RawObjectStore;
 use ratatoskr_threads_archive::telemetry::SERVICE_NAME;
+use ratatoskr_threads_archive::threads_api::ThreadsApi;
 use ratatoskr_threads_archive::{BusConfig, Config, Database};
-use ratatoskr_threads_archive_service::RuntimeState;
+use ratatoskr_threads_archive_service::{RuntimeState, connection};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -49,10 +53,94 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("check-config") {
         return check_config();
     }
+    if let Some(command @ ("connect" | "disconnect")) = arguments.first().map(String::as_str) {
+        return change_connection(command, &arguments);
+    }
     match tokio_main() {
         Ok(()) => ExitCode::SUCCESS,
         Err(exit) => exit,
     }
+}
+
+/// `<binary> connect <user-uuid>` and `<binary> disconnect <user-uuid>`.
+fn change_connection(command: &str, arguments: &[String]) -> ExitCode {
+    let [_, user] = arguments else {
+        eprintln!("usage: ratatoskr-threads-archive {command} <user-uuid>");
+        return ExitCode::from(2);
+    };
+    let Ok(user) = user.parse::<Uuid>() else {
+        eprintln!("{SERVICE_NAME}: the user must be a UUID");
+        return ExitCode::from(2);
+    };
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{SERVICE_NAME}: {error}");
+            return ExitCode::from(78);
+        }
+    };
+    match run_connection_command(command == "connect", &config, user) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{SERVICE_NAME}: {command} failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[tokio::main]
+async fn run_connection_command(
+    connect: bool,
+    config: &Config,
+    user: Uuid,
+) -> Result<(), BoxError> {
+    let url = config
+        .storage
+        .database_url
+        .as_ref()
+        .ok_or("RATATOSKR__STORAGE__DATABASE_URL is required")?;
+    let database = Database::connect(url.expose_secret(), 2, Duration::from_secs(5)).await?;
+    database.apply_schema().await?;
+    let output = std::io::stdout();
+    if connect {
+        let api = ThreadsApi::official()?;
+        let input = std::io::stdin().lock();
+        connection::connect(&database, &config.threads_app, &api, user, input, output).await?;
+    } else {
+        connection::disconnect(&database, user, output).await?;
+    }
+    database.close().await;
+    Ok(())
+}
+
+/// The reader of the own posts, or `None` when no app is configured.
+fn own_posts(config: &Config, database: &Database) -> Result<Option<OwnPosts>, BoxError> {
+    let Some(root) = &config.storage.raw_object_root else {
+        return Ok(None);
+    };
+    if config.threads_app.token_key_path.is_none() {
+        return Ok(None);
+    }
+    let accounts = AccountStore::new(
+        database.clone(),
+        connection::token_cipher(&config.threads_app)?,
+    );
+    Ok(Some(OwnPosts::new(
+        database.clone(),
+        accounts,
+        ThreadsApi::official()?,
+        RawObjectStore::new(root),
+    )))
+}
+
+fn spawn_own_posts(tasks: &mut Supervisor, own_posts: Option<OwnPosts>) {
+    let Some(own_posts) = own_posts.map(Arc::new) else {
+        return;
+    };
+    tasks.spawn("own_posts", move |attempt| {
+        let own_posts = Arc::clone(&own_posts);
+        async move { own_posts.keep_reading(attempt).await }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,6 +475,11 @@ async fn tokio_main() -> Result<(), ExitCode> {
         ExitCode::FAILURE
     })?;
 
+    let own_posts = own_posts(&config, &database).map_err(|error| {
+        tracing::error!(%error, "the own posts cannot be read with this configuration");
+        ExitCode::from(78)
+    })?;
+
     let readiness = Readiness::new();
     let bus = readiness.component("bus");
     let runtime = Arc::new(RuntimeState::new(readiness.clone()));
@@ -399,6 +492,7 @@ async fn tokio_main() -> Result<(), ExitCode> {
     let stop = CancellationToken::new();
     let mut tasks = Supervisor::new(readiness, stop.clone());
     nats::spawn_outbox_upkeep(&mut tasks, &database, config.tombstone.resend_policy());
+    spawn_own_posts(&mut tasks, own_posts);
     runtime.mark_startup_complete();
     tracing::info!(
         admin = %config.admin.listen_address,

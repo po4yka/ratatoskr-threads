@@ -168,8 +168,8 @@ async fn preview_matches_apply_counts_and_leaves_durable_state_unchanged() {
     let account_id = uuid::Uuid::now_v7();
     sqlx::query(
         "insert into threads_archive.accounts \
-         (account_id, user_ref, provider_account_id, username, account_type, connection_status, \
-          scopes, connected_at) values ($1, $2, $3, 'redacted', 'personal', 'connected', \
+         (account_id, user_ref, provider_account_id, username, connection_status, \
+          scopes, connected_at) values ($1, $2, $3, 'redacted', 'connected', \
           'threads_basic', now())",
     )
     .bind(account_id)
@@ -496,16 +496,16 @@ async fn connection_deletion_erases_credentials_but_preserves_an_independent_exp
     let post_id = uuid::Uuid::now_v7();
     sqlx::query(
         "insert into threads_archive.posts \
-         (post_id, account_id, provider_post_id, permalink, post_kind, acquisition_method, \
-          saved_authority, upstream_status) values ($1, $2, 'connection-shared-post', \
+         (post_id, provider_post_id, permalink, post_kind, acquisition_method, \
+          saved_authority, upstream_status) values ($1, 'account-shared', \
           'https://www.threads.net/@safe/post/account-shared', 'post', 'official_api', \
           'authoritative_platform_state', 'active')",
     )
     .bind(post_id)
-    .bind(account_id)
     .execute(pool)
     .await
     .expect("official post stores");
+    list_own_post(pool, owner, account_id, post_id).await;
     let capture_id = uuid::Uuid::now_v7();
     sqlx::query(
         "insert into threads_archive.captures \
@@ -536,7 +536,8 @@ async fn connection_deletion_erases_credentials_but_preserves_an_independent_exp
            (select count(*) from threads_archive.accounts), \
            (select count(*) from threads_archive.credentials), \
            (select count(*) from threads_archive.captures where capture_id = $1), \
-           (select account_id from threads_archive.posts where post_id = $2), \
+           (select account_id from threads_archive.library_posts \
+            join threads_archive.posts using (provider_post_id) where post_id = $2), \
            (select acquisition_method from threads_archive.captures where capture_id = $1), \
            (select saved_authority from threads_archive.captures where capture_id = $1)",
     )
@@ -579,8 +580,8 @@ async fn insert_connection_with_credential(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "insert into threads_archive.accounts \
-         (account_id, user_ref, provider_account_id, username, account_type, connection_status, \
-          scopes, connected_at) values ($1, $2, $3, 'redacted', 'personal', 'connected', \
+         (account_id, user_ref, provider_account_id, username, connection_status, \
+          scopes, connected_at) values ($1, $2, $3, 'redacted', 'connected', \
           'threads_basic', now())",
     )
     .bind(account_id)
@@ -590,8 +591,8 @@ async fn insert_connection_with_credential(
     .await?;
     sqlx::query(
         "insert into threads_archive.credentials \
-         (credential_id, account_id, access_token_ciphertext, token_version, scopes) \
-         values ($1, $2, $3, 1, 'threads_basic')",
+         (credential_id, account_id, access_token_ciphertext, expires_at, refresh_after) \
+         values ($1, $2, $3, now(), now())",
     )
     .bind(uuid::Uuid::now_v7())
     .bind(account_id)
@@ -609,8 +610,8 @@ async fn connection_only_sources_each_emit_one_removal_and_replay_is_idempotent(
     let account_id = uuid::Uuid::now_v7();
     sqlx::query(
         "insert into threads_archive.accounts \
-         (account_id, user_ref, provider_account_id, username, account_type, connection_status, \
-          scopes, connected_at) values ($1, $2, $3, 'redacted', 'personal', 'connected', \
+         (account_id, user_ref, provider_account_id, username, connection_status, \
+          scopes, connected_at) values ($1, $2, $3, 'redacted', 'connected', \
           'threads_basic', now())",
     )
     .bind(account_id)
@@ -624,12 +625,11 @@ async fn connection_only_sources_each_emit_one_removal_and_replay_is_idempotent(
         let post_id = uuid::Uuid::now_v7();
         sqlx::query(
             "insert into threads_archive.posts \
-             (post_id, account_id, provider_post_id, permalink, post_kind, acquisition_method, \
-              saved_authority, upstream_status) values ($1, $2, $3, $4, 'post', 'official_api', \
+             (post_id, provider_post_id, permalink, post_kind, acquisition_method, \
+              saved_authority, upstream_status) values ($1, $2, $3, 'post', 'official_api', \
               'authoritative_platform_state', 'active')",
         )
         .bind(post_id)
-        .bind(account_id)
         .bind(format!("connection-only-{index}"))
         .bind(format!(
             "https://www.threads.net/@safe/post/connection-only-{index}"
@@ -637,6 +637,7 @@ async fn connection_only_sources_each_emit_one_removal_and_replay_is_idempotent(
         .execute(pool)
         .await
         .expect("connection-only post stores");
+        list_own_post(pool, owner, account_id, post_id).await;
         let source_id = uuid::Uuid::now_v7();
         sqlx::query(
             "insert into threads_archive.social_sources \
@@ -693,4 +694,30 @@ async fn connection_only_sources_each_emit_one_removal_and_replay_is_idempotent(
     assert_eq!(counts, (0, 0, 1, 2));
 
     test.cleanup().await.expect("cleanup must drop");
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "fixture helper of the disposable database"
+)]
+/// Lists a stored post as one that the account of `owner` published.
+async fn list_own_post(
+    pool: &sqlx::PgPool,
+    owner: uuid::Uuid,
+    account_id: uuid::Uuid,
+    post_id: uuid::Uuid,
+) {
+    sqlx::query(
+        "insert into threads_archive.library_posts \
+         (source_id, user_ref, provider_post_id, permalink, collected_at, account_id, \
+          official_text, official_at) \
+         select gen_random_uuid(), $1, provider_post_id, permalink, now(), $2, 'Own words', now() \
+         from threads_archive.posts where post_id = $3",
+    )
+    .bind(owner)
+    .bind(account_id)
+    .bind(post_id)
+    .execute(pool)
+    .await
+    .expect("the own post is listed");
 }

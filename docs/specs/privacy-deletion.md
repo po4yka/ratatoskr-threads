@@ -34,27 +34,31 @@ about it. The library implements this; the service has no route or command for i
   source identity, also for a capture without a text. A capture command that Platform issued at or
   before that time is refused when it arrives later. The `issued_at` of its envelope decides, never
   `captured_at`, which can be the clock of a browser. A later command captures the post again.
-- A late command for a post that another capture or a Data Export of the owner still holds is accepted,
+- A late command for a post that another capture, a Data Export or a connected account of the
+  owner still holds is accepted,
   because the deletion erased no post.
 - When the post stays, the text of the deleted capture goes everywhere: from the revisions, from the facts in
-  the outbox and from Knowledge. If a fact with that text exists and no other capture or Data Export of the
-  owner has the same text, one `social.source.removed.v1` and then a new `social.source.captured.v1` with the
+  the outbox and from Knowledge. If a fact with that text exists and no other capture, Data Export or
+  connected account of the owner has the same text, one `social.source.removed.v1` and then a new `social.source.captured.v1` with the
   remaining evidence commit. Knowledge then analyses the remaining text once more. If the text was never
   published, or something else has it, nothing is sent.
 - Planned: serialize a deletion with the intake. A command that is stored in the same moment as the deletion
   can still keep its capture.
 - A deletion never claims a native unsave or an upstream deletion.
-- The post leaves [the list of the owner](read-routes.md) with the last capture, unless a Data Export named it.
+- The post leaves [the list of the owner](read-routes.md) with the last capture, unless a Data Export or
+  the official API named it.
 - No operation deletes a Data Export yet, so a post that an export named stays in the archive.
 
 ## Connection
 
-- The deletion removes the encrypted credentials, the credential audit, budgets, checkpoints and the account
-  row.
+- The deletion removes the encrypted token, the credential audit, the checkpoint, the account row, and the answers
+  that the token got, whose files get a deletion task.
+- `disconnect` is another thing: it [deletes the token only](official-oauth.md#commands).
 - Posts of the account that nothing else needs go too. Each source without another holding produces one removal
   fact.
 - Explicit captures survive with their acquisition method and saved authority, and their source produces no
-  removal fact.
+  removal fact. When the text of the official API was published and nothing else has it, one removal and then a
+  new fact with the remaining evidence commit, as for a [capture](#capture).
 - The operation makes no provider write: it deletes no provider post and unsaves nothing.
 
 ## Completion

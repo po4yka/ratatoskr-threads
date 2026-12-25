@@ -1,6 +1,6 @@
 # Ratatoskr Threads
 
-`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. The product offers one thing today: capture of a post by its link. A capture keeps the link, the author in it and the time. A capture with the browser extension also keeps the text that the browser showed, which Knowledge analyses. A capture causes no request to Threads or Meta. The import of a Threads Data Export is library code: a user cannot start it, and its entry point waits for a decision of the owner. The code also holds a connection to an official account and a sync of its own posts and replies. The product does not offer them, and nothing in the service starts them.
+`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. A user can capture a post by its link. A capture keeps the link, the author in it and the time. A capture with the browser extension also keeps the text that the browser showed, which Knowledge analyses. A capture causes no request to Threads or Meta. The import of a Threads Data Export is library code: a user cannot start it, and its entry point waits for a decision of the owner. An operator can connect the Threads account of a user, and the service then reads the own posts of that user through the official API ([`docs/specs/own-account-sync.md`](docs/specs/own-account-sync.md)).
 
 > **Status:** implementation plan items 1 through 9 are complete. Item 9 adds complete owner-deletion enumeration and downstream removal facts, and parser-version reprocessing with read-only dry-run fidelity. Not every capability runs in the service yet; see Project status.
 
@@ -21,13 +21,12 @@ Threads does not currently provide Ratatoskr with an authoritative API for enume
 
 ### Official account lane
 
-The product does not offer this lane. Where supported by the current Threads API and granted permissions, the code may handle:
+An operator connects the account of a user with a command. The service then reads, with the permission `threads_basic`:
 
-- Threads user identity;
-- the user's own posts and replies;
-- officially available interaction and insights data;
-- publishing only through separately granted write authority;
-- token expiry, refresh, reauthorization, and audit.
+- the identity of the account;
+- the own posts of the user.
+
+It refreshes the token, and tells the user when a new grant is needed. Replies, interactions, insights and publishing need other permissions, and nothing asks for them.
 
 ### Explicit capture lane
 
@@ -62,8 +61,8 @@ Threads page
 - versioned Threads Data Export imports, as library code without an entry point;
 - normalized social-source events;
 - preservation of raw provider records;
-- read routes for the captured and imported posts and the data exports of a user ([`docs/specs/read-routes.md`](docs/specs/read-routes.md));
-- official account connection, credentials and own-post sync, which exist in code and are not offered.
+- read routes for the captured, imported and own posts and the data exports of a user ([`docs/specs/read-routes.md`](docs/specs/read-routes.md));
+- the connection of a Threads account by an operator, its token, and the reading of its own posts.
 
 The service does not use user passwords, server-side browser cookies, hidden bookmark APIs, or stealth automation.
 
@@ -98,7 +97,6 @@ startup. The first version declares:
 accounts
 credentials
 credential_audit
-account_budgets
 account_sync_checkpoints
 raw_objects
 posts
@@ -161,7 +159,7 @@ A replay of the same capture converges on the same local source record while pre
 
 A capture arrives as a `social.capture.requested.v1` command on `cmd.threads.capture.requested.v1`. One transaction stores the inbox marker, the capture, the fact and the operation reports, and every operation gets an end: from Knowledge when a text is known, and from this service when none is. [`docs/specs/explicit-capture-intake.md`](docs/specs/explicit-capture-intake.md) has the rules.
 
-The outbox relay of `ratatoskr-service-runtime` publishes `platform.operation.reported.v1`, `social.source.captured.v1`, `social.source.updated.v1` and `social.source.removed.v1` to `evt.` plus the event type. `outbox.subject` carries a CHECK listing exactly those four, a failed publication records `attempt_count`, `last_error` and a backoff `next_attempt_at` so one failing row never starves the rows behind it, and an acknowledgement timeout is indistinguishable from a permission denial: check the NATS server log for a `Publish Violation`.
+The outbox relay of `ratatoskr-service-runtime` publishes `platform.operation.reported.v1`, `social.source.captured.v1`, `social.source.updated.v1`, `social.source.removed.v1` and `platform.notification.raised.v1` to `evt.` plus the event type. `outbox.subject` carries a CHECK listing exactly those five, a failed publication records `attempt_count`, `last_error` and a backoff `next_attempt_at` so one failing row never starves the rows behind it, and an acknowledgement timeout is indistinguishable from a permission denial: check the NATS server log for a `Publish Violation`.
 
 A supervised task that stops (the relay, a consumer or the outbox upkeep) makes `/health/ready` 503 with the check of its name and starts again in the same process. Without the broker the process still starts, serves the read routes and connects when the broker is up. See [`docs/specs/service-runtime.md`](docs/specs/service-runtime.md).
 
@@ -223,17 +221,9 @@ normalized projection.
 
 ## Official account connection
 
-The product does not offer the connection or the own-post sync. This section describes the code.
+`ratatoskr-threads-archive connect <user-uuid>` connects an account, and `disconnect <user-uuid>` ends the connection. No route takes part. [`docs/specs/official-oauth.md`](docs/specs/official-oauth.md) says what Meta needs, and [`docs/specs/operator-example.md`](docs/specs/operator-example.md#the-connection-of-a-threads-account) has the steps on the host.
 
-Credential requirements:
-
-- OAuth state and callback-user binding;
-- minimum required scopes;
-- encrypted token storage and rotation;
-- expiry and refresh tracking;
-- explicit capability detection;
-- separate consent for publishing or other provider mutations;
-- no tokens in events, logs, traces, or public client responses.
+The service publishes at most 10 own posts each hour, because Knowledge analyses each one for money.
 
 Account synchronization and explicit captures are related by provider identity but remain distinct sources of authority.
 
@@ -338,27 +328,26 @@ Every operation records acquisition method, authority, parser version, warnings,
 3. Add explicit capture, and the text of a post from the browser extension. ✓
 4. Publish normalized social-source events. ✓
 5. Integrate mobile Share Extensions and browser extension.
-6. Add encrypted official OAuth and capability discovery. ✓ (library, not offered)
-7. Add own-account synchronization. ✓ (library, not offered)
+6. Connect an official account and keep its token. ✓
+7. Read the own posts of a connected account. ✓ (without replies)
 8. Add safe versioned Data Export imports. ✓ (library)
 9. Integrate linked documents with Extractor and analysis with Knowledge.
 
 ## Workspace integration
 
-`ratatoskr-workspace` pins this service (`workspace.toml` entry `threads` in the `social` profile, with the commit in `workspace.lock`) and its harness checks it against the rest of the fleet: the operator listener `9084` in the port allocation table, the Threads stanza and the Edge-provisioned durables `threads_browser_capture` and `ratatoskr_threads_deletion_acks` in the bus ACL and durable checks. No composed Compose profile starts this service, and no cross-service run covering it has been recorded: the social-capture flow of the native smoke of changeset XR-021 is not reported as run, so the hops from the browser extension through Platform to this service, and from its facts to Knowledge, rest on this repository's own broker and database tests. Those include the authorized-broker test `crates/threads-archive/tests/nats_inbox_prefix.rs`, which runs the shipped `deploy/nats/identity.conf` stanza on a private broker. The official OAuth, own-account synchronization, Data Export import and publishing capabilities are covered only by recorded provider fixtures, mock servers and synthetic archives.
+`ratatoskr-workspace` pins this service (`workspace.toml` entry `threads` in the `social` profile, with the commit in `workspace.lock`) and its harness checks it against the rest of the fleet: the operator listener `9084` in the port allocation table, the Threads stanza and the Edge-provisioned durables `threads_browser_capture` and `ratatoskr_threads_deletion_acks` in the bus ACL and durable checks. No composed Compose profile starts this service, and no cross-service run covering it has been recorded: the social-capture flow of the native smoke of changeset XR-021 is not reported as run, so the hops from the browser extension through Platform to this service, and from its facts to Knowledge, rest on this repository's own broker and database tests. Those include the authorized-broker test `crates/threads-archive/tests/nats_inbox_prefix.rs`, which runs the shipped `deploy/nats/identity.conf` stanza on a private broker. The connection of an account and the reading of its own posts are covered only by a local fake of the API, and the Data Export import only by synthetic archives.
 
 ## Project status
 
 Implementation plan items 1 through 9 exist: the service owns schema/provenance, explicit capture
-with the text of the browser extension, social-source publication, encrypted official OAuth capability discovery,
-checkpointed official own-post/reply observations, safe raw-first Data Export reconciliation,
+with the text of the browser extension, social-source publication, the connection of an official account,
+the reading of its own posts, safe raw-first Data Export reconciliation,
 privacy deletion and parser reprocessing.
 
-The service binary runs the capture consumer, the outbox relay and the deletion-acknowledgement
-consumer, and serves the read routes on the product listener. The operator
+The service binary runs the capture consumer, the outbox relay, the deletion-acknowledgement
+consumer and, when a Threads app is configured, the reader of the own posts, and serves the read routes on the product listener. The operator
 command `reprocess-export` runs parser
-reprocessing. OAuth, own-account synchronization, Data Export receipt and import,
+reprocessing, and `connect` and `disconnect` change the connection of an account. No test calls the real API. Data Export receipt and import,
 privacy deletion and Knowledge completion linkage are tested library capabilities
 that nothing in the service starts yet. The entry point of the Data Export import waits for a
-decision of the owner, so `/v1/threads/data-exports` answers an empty list until then. The product does
-not offer OAuth and own-account synchronization. Provider writes (item 10) remain planned.
+decision of the owner, so `/v1/threads/data-exports` answers an empty list until then. Provider writes (item 10) remain planned.

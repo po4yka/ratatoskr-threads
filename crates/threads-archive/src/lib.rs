@@ -4,13 +4,11 @@
 //! Domain library for the Ratatoskr Threads bounded context.
 //!
 //! The foundation owns process configuration, telemetry bootstrap, and
-//! application of the first-version `threads_archive` schema. Account
-//! connection and Data Export imports arrive with later
-//! implementation plan items; explicit-capture intake lives in the `capture`
-//! module.
+//! application of the first-version `threads_archive` schema. Explicit-capture
+//! intake lives in the `capture` module, and the own posts of a connected
+//! account in `account_sync`.
 
-/// Provenance semantics: the capability matrix, acquisition modes and their
-/// authority ceilings, and the upstream-versus-preservation boundary.
+/// The scheduled reading of the own posts of a connected account.
 pub mod account_sync;
 /// The deletion of raw evidence that nothing refers to any more.
 pub mod blob_deletion;
@@ -18,11 +16,15 @@ pub mod blob_deletion;
 pub mod browser_capture_command;
 /// Transactional inbox intake for Platform-routed browser captures.
 pub mod browser_capture_inbox;
+/// Provenance semantics: the capability matrix, acquisition modes and their
+/// authority ceilings, and the upstream-versus-preservation boundary.
 pub mod capability;
 /// Explicit capture intake: validated requests and stored capture records.
 pub mod capture;
 pub(crate) mod capture_reporting;
 pub mod config;
+/// The encryption of the stored provider token.
+pub mod credential_cipher;
 /// Safe Data Export archive receipt, inspection, parsing, and reconciliation.
 pub mod data_export;
 /// Deterministic parser-version reprocessing over retained immutable exports.
@@ -37,7 +39,8 @@ pub mod knowledge;
 pub mod library;
 /// The bus connection, its durables and the supervised tasks that use them.
 pub mod nats;
-/// Official Threads OAuth credentials and account capability discovery.
+pub(crate) mod notifications;
+/// The connection of a Threads account: the authorization and the stored grant.
 pub mod oauth;
 /// The outbox and the inbox on `ratatoskr-service-runtime`, and the upkeep of the outbox.
 pub mod outbox;
@@ -51,10 +54,12 @@ pub mod raw_objects;
 pub mod removal_acknowledgement;
 /// Structured logs and the Prometheus registry.
 pub mod telemetry;
+/// The client of the official Threads API.
+pub mod threads_api;
 
 pub use config::{
     AdminConfig, ApiConfig, BusConfig, Config, ConfigError, Limits, StorageConfig, TelemetryConfig,
-    TombstoneConfig,
+    ThreadsAppConfig, TombstoneConfig,
 };
 pub use database::{Database, PersistenceError};
 pub use telemetry::{TelemetryError, TelemetryGuard, init_telemetry};

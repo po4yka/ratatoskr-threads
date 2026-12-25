@@ -6,7 +6,9 @@ OAuth credentials, own/private content, captures/notes, relation graph, Data Exp
 
 ## Threats and controls
 
-- **Credential/account mix-up:** PKCE/state, encrypted least-privilege tokens, exact binding, refresh/revoke.
+- **Credential/account mix-up:** a fresh state in the process of one command, encrypted least-privilege tokens bound to their account, one owner for each account.
+- **Token in a request address:** Meta takes the token as a query parameter. No error or log holds an address, the client follows no redirect, and one fixed host gets it.
+- **Cost of a long history:** a fixed portion of own posts for each hour, planned in the database before each run.
 - **Unauthorized write:** separate scope/consent, idempotency, current capability check, audit.
 - **Privacy bypass/hidden scraping:** prohibit passwords/cookies/hidden endpoints; supported APIs only, and no provider request for a capture.
 - **Malicious URL/archive:** strict classification plus file/count/size/decompression/path limits and isolated parsing.

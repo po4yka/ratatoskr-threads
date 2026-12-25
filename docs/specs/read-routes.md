@@ -1,6 +1,6 @@
 # Read routes
 
-What a user can read from the archive: their captured and imported posts, and their data exports. The product listener (`RATATOSKR__API__LISTEN_ADDRESS`, default `127.0.0.1:8101`) serves them under the prefix `/v1/threads` for Platform's Edge, which proxies the path unchanged. The route in Edge belongs to `ratatoskr-platform`.
+What a user can read from the archive: their captured, imported and own posts, and their data exports. The product listener (`RATATOSKR__API__LISTEN_ADDRESS`, default `127.0.0.1:8101`) serves them under the prefix `/v1/threads` for Platform's Edge, which proxies the path unchanged. The route in Edge belongs to `ratatoskr-platform`.
 
 ## Caller
 
@@ -35,24 +35,24 @@ What a user can read from the archive: their captured and imported posts, and th
 | Member | Meaning |
 |---|---|
 | `source_id` | The `social_source_id` of the published facts |
-| `permalink` | The canonical permalink of a capture, or the permalink that the export states |
+| `permalink` | The canonical permalink of a capture or an own post, or the permalink that the export states |
 | `author` | The handle in the permalink, or `null` when the permalink has another form. No provider answer confirmed it |
 | `excerpt` | In a list: the first 280 characters of the text, or `null` |
 | `text` | In one post: the whole text, or `null` |
 | `relations` | In one post: `relation_kind` and `target_post_id` of each relation that the evidence of the user names |
-| `collected_at` | The time of the capture, or the receipt time of the export. The first of them stays |
+| `collected_at` | The time of the capture, the receipt time of the export, or the time when the own post was first listed. The first of them stays |
 | `media` | Always empty. No lane of this service records media facts yet |
-| `acquisition` | `method` and `saved_authority` of the newest capture, or `data_export` and `export_observation` without one, and `data_export_id`, the first export that named the post, or `null` |
-| `availability` | `available` with `observed_at`, the capture time of the newest text that the browser of the user showed. Otherwise `unknown` and `null` |
+| `acquisition` | `official_api` and `authoritative_platform_state` for an own post. Otherwise `method` and `saved_authority` of the newest capture, or `data_export` and `export_observation` without one, and `data_export_id`, the first export that named the post, or `null` |
+| `availability` | `available` with `observed_at`, the time when the official API gave the own post in its present form or, without one, the capture time of the newest text that the browser of the user showed. Otherwise `unknown` and `null` |
 
-- `available` says that the post could be read in the browser at `observed_at`, and nothing about now. `unknown` is a post that nobody has shown: a saved link, or a post that only an export names. Nobody asks Threads whether a post still exists, so no other state occurs.
-- `text` is the text of the Data Export of the user or, without one, the text with the newest capture time that the browser extension sent. A capture without a text never hides it. A post without any text says `null`, never an empty string.
+- `available` says that the post could be read at `observed_at`, and nothing about now. `unknown` is a post that nobody has shown: a saved link, or a post that only an export names. Nobody asks Threads whether a post still exists, and a post that a later listing does not name stays as it is, so no other state occurs.
+- `text` is the text of the official API for an own post, else the text of the Data Export of the user or, without one, the text with the newest capture time that the browser extension sent. A capture without a text never hides it. A post without any text says `null`, never an empty string.
 - A text is plain text, not markup. A client escapes it before it shows it.
-- `saved_authority` is `explicit_user_capture` or `export_observation`. Neither says that the post is in the native Saved list of Threads now. No member says so, because Threads offers no interface that reads that list.
-- One post is one item for a user, whether they captured it, imported it, or both, and however often. A second capture or an import does not move it.
-- The archive shares its post records between users. A text, a relation and an availability come only from the captures and the exports of the user who asks.
-- A post leaves the list when its last capture is removed, unless an export named it.
-- The posts of a connected account are not listed.
+- `saved_authority` is `explicit_user_capture`, `export_observation` or `authoritative_platform_state`. The last one says that the user published the post. None says that the post is in the native Saved list of Threads now. No member says so, because Threads offers no interface that reads that list.
+- One post is one item for a user, whether they captured it, imported it or published it, and however often. Nothing moves it.
+- The archive shares its post records between users. A text, a relation and an availability come only from the captures, the exports and the connected account of the user who asks.
+- A post leaves the list when its last capture is removed, unless an export or the official API named it.
+- The posts of a connected account are listed from the first [listing](own-account-sync.md) on, before their analysis. A disconnected account keeps its posts.
 
 ## A data export
 

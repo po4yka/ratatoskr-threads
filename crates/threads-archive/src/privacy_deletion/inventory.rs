@@ -6,7 +6,6 @@ const fn disposition(class: OwnedDataClass, action: DeletionAction) -> DataClass
 
 /// The exact first-version storage inventory, including `BlobStore` reference classes.
 pub const OWNED_DATA_CLASSES: &[OwnedDataClass] = &[
-    OwnedDataClass::AccountBudgets,
     OwnedDataClass::AccountSyncCheckpoints,
     OwnedDataClass::Accounts,
     OwnedDataClass::BlobDeletionTasks,
@@ -36,10 +35,6 @@ pub const OWNED_DATA_CLASSES: &[OwnedDataClass] = &[
 
 /// Capture-target classification for every owned row and blob class.
 pub const CAPTURE_DELETION_CLASSIFICATIONS: &[DataClassDisposition] = &[
-    disposition(
-        OwnedDataClass::AccountBudgets,
-        DeletionAction::NotApplicable,
-    ),
     disposition(
         OwnedDataClass::AccountSyncCheckpoints,
         DeletionAction::NotApplicable,
@@ -96,7 +91,6 @@ pub const CAPTURE_DELETION_CLASSIFICATIONS: &[DataClassDisposition] = &[
 
 /// Official-connection classification for every owned row and blob class.
 pub const CONNECTION_DELETION_CLASSIFICATIONS: &[DataClassDisposition] = &[
-    disposition(OwnedDataClass::AccountBudgets, DeletionAction::Delete),
     disposition(
         OwnedDataClass::AccountSyncCheckpoints,
         DeletionAction::Delete,
@@ -125,7 +119,7 @@ pub const CONNECTION_DELETION_CLASSIFICATIONS: &[DataClassDisposition] = &[
     ),
     disposition(OwnedDataClass::ExportRuns, DeletionAction::NotApplicable),
     disposition(OwnedDataClass::Inbox, DeletionAction::RetainAudit),
-    disposition(OwnedDataClass::LibraryPosts, DeletionAction::NotApplicable),
+    disposition(OwnedDataClass::LibraryPosts, DeletionAction::Delete),
     disposition(
         OwnedDataClass::LocalSourceRemovals,
         DeletionAction::RetainAudit,
@@ -134,14 +128,14 @@ pub const CONNECTION_DELETION_CLASSIFICATIONS: &[DataClassDisposition] = &[
     disposition(OwnedDataClass::PostRelations, DeletionAction::Detach),
     disposition(OwnedDataClass::PostRevisions, DeletionAction::Detach),
     disposition(OwnedDataClass::Posts, DeletionAction::Detach),
-    disposition(OwnedDataClass::RawObjects, DeletionAction::Detach),
+    disposition(OwnedDataClass::RawObjects, DeletionAction::Delete),
     disposition(OwnedDataClass::SocialAnalysisLinks, DeletionAction::Detach),
     disposition(
         OwnedDataClass::SocialSourceRevisions,
         DeletionAction::Detach,
     ),
     disposition(OwnedDataClass::SocialSources, DeletionAction::Detach),
-    disposition(OwnedDataClass::RawObjectBlob, DeletionAction::Detach),
+    disposition(OwnedDataClass::RawObjectBlob, DeletionAction::Delete),
     disposition(
         OwnedDataClass::ExportArchiveBlob,
         DeletionAction::NotApplicable,
@@ -153,7 +147,6 @@ impl OwnedDataClass {
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
-            Self::AccountBudgets => "table:account_budgets",
             Self::AccountSyncCheckpoints => "table:account_sync_checkpoints",
             Self::Accounts => "table:accounts",
             Self::BlobDeletionTasks => "table:blob_deletion_tasks",

@@ -11,8 +11,7 @@ use ratatoskr_threads_archive::Database;
 use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url};
 
 /// The relations AGENTS.md's persistence vocabulary declares, no more, no fewer.
-const DECLARED_TABLES: [&str; 24] = [
-    "account_budgets",
+const DECLARED_TABLES: [&str; 23] = [
     "account_sync_checkpoints",
     "accounts",
     "blob_deletion_tasks",
@@ -568,9 +567,9 @@ async fn a_malformed_relation_kind_is_refused_by_named_check() {
 #[tokio::test]
 async fn two_harness_databases_are_isolated_and_drop_on_cleanup() {
     const INSERT_ACCOUNT: &str = "insert into threads_archive.accounts \
-         (account_id, user_ref, provider_account_id, username, account_type, \
+         (account_id, user_ref, provider_account_id, username, \
           connection_status, scopes, connected_at) \
-         values ($1, $1, $2, 'who', 'business', 'connected', '', now())";
+         values ($1, $1, $2, 'who', 'connected', '', now())";
 
     let one = TestDatabase::create().await.expect("database one");
     let two = TestDatabase::create().await.expect("database two");

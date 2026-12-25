@@ -91,6 +91,7 @@ fn valid_configuration_report_renders_no_secret_material() {
             database_url: Some(secrecy::SecretString::from(
                 "postgres://threads:hunter2@127.0.0.1:5437/threads",
             )),
+            raw_object_root: None,
         },
         ..Config::default()
     };
@@ -209,4 +210,58 @@ fn tombstone_cap_below_the_delay_is_refused() {
     let error = Config::from_environment(with_tombstone(&[(RESEND_AFTER, "30000")]))
         .expect_err("a delay above the default cap needs a cap of its own");
     assert!(error.to_string().contains(RESEND_CAP), "{error}");
+}
+
+const APP: [(&str, &str); 5] = [
+    ("RATATOSKR__THREADS_APP__APP_ID", "1234567890"),
+    (
+        "RATATOSKR__THREADS_APP__APP_SECRET_PATH",
+        "/run/ratatoskr/app-secret",
+    ),
+    (
+        "RATATOSKR__THREADS_APP__REDIRECT_URI",
+        "https://threads.example.org/connected",
+    ),
+    (
+        "RATATOSKR__THREADS_APP__TOKEN_KEY_PATH",
+        "/run/ratatoskr/token-key",
+    ),
+    ("RATATOSKR__STORAGE__RAW_OBJECT_ROOT", "/var/lib/raw"),
+];
+
+#[test]
+fn the_threads_app_is_configured_completely_or_not_at_all() {
+    let config = Config::from_environment(with_tombstone(&APP)).expect("a complete app loads");
+    assert_eq!(config.threads_app.app_id.as_deref(), Some("1234567890"));
+    Config::from_environment(with_tombstone(&[])).expect("no app is a valid configuration");
+    Config::from_environment(with_tombstone(&[APP[4]])).expect("the directory may stand alone");
+
+    for missing in 0..APP.len() {
+        let mut entries = APP.to_vec();
+        let (key, _) = entries.remove(missing);
+        let error = Config::from_environment(with_tombstone(&entries))
+            .expect_err("an incomplete app is refused");
+        assert_eq!(error.violations.len(), 1, "{error}");
+        assert!(error.to_string().contains(key), "{error}");
+    }
+}
+
+#[test]
+fn a_wrong_value_of_the_threads_app_is_refused_once_and_without_the_value() {
+    for (position, wrong) in [
+        (0, "abc"),
+        (1, "relative/secret"),
+        (2, "http://threads.example.org/connected"),
+        (2, "https://threads.example.org/connected?wrong=1"),
+        (3, "relative/key"),
+        (4, "relative/raw"),
+    ] {
+        let mut entries = APP;
+        entries[position].1 = wrong;
+        let error = Config::from_environment(with_tombstone(&entries))
+            .expect_err("the wrong value is refused");
+        assert_eq!(error.violations.len(), 1, "{error}");
+        assert!(error.to_string().contains(APP[position].0), "{error}");
+        assert!(!error.to_string().contains(wrong), "{error}");
+    }
 }

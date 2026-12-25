@@ -155,7 +155,7 @@ state. Telegram is an explicit-capture client, like a share target or the browse
     Keep a `social.source.removed.v1` row until Knowledge acknowledges it.
 15. Write only to `threads_archive`, with no foreign key to another schema. The persistence
     vocabulary is these tables, no more and no fewer; a schema change updates this list: `accounts`,
-    `credentials`, `credential_audit`, `account_budgets`, `account_sync_checkpoints`, `raw_objects`,
+    `credentials`, `credential_audit`, `account_sync_checkpoints`, `raw_objects`,
     `posts`, `post_revisions`, `post_relations`, `captures`,
     `social_sources`, `social_source_revisions`, `social_analysis_links`, `export_runs`,
     `export_records`, `library_posts`, `outbox`, `inbox`, `deletion_operations`,

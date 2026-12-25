@@ -1,4 +1,4 @@
-//! What one owner collected: the captured and imported posts, and the data exports.
+//! What one owner collected: the captured, imported and own posts, and the data exports.
 //!
 //! Every query names the owner, reads at most one page plus one row, and starts from an index on
 //! the page key. A page key never changes after its row is written, so a walk from page to page
@@ -53,7 +53,8 @@ pub struct PostRelation {
 /// How a post came into the archive, and what that proves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Acquisition {
-    /// The acquisition method of the newest capture, or `data_export` without one.
+    /// `official_api` for an own post, else the method of the newest capture, or `data_export`
+    /// without one.
     pub method: String,
     /// The authority that this method proves.
     pub saved_authority: String,
@@ -61,10 +62,10 @@ pub struct Acquisition {
     pub data_export_id: Option<Uuid>,
 }
 
-/// Whether the browser of the owner showed the post at Threads. This service never asks.
+/// Whether the official API or the browser of the owner showed the post at Threads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Availability {
-    /// `available` when a capture brought the text, else `unknown`.
+    /// `available` for an own post or when a capture brought the text, else `unknown`.
     pub state: &'static str,
     /// When it was observed.
     pub observed_at: Option<WireTimestamp>,
@@ -181,6 +182,10 @@ pub(crate) struct OwnerEvidence {
     /// The newest text that a browser of the owner showed, and its time.
     pub(crate) shown_text: Option<String>,
     pub(crate) shown_at: Option<DateTime<Utc>>,
+    /// When the official API gave the text of the own post, that text, and when it was published.
+    pub(crate) official_at: Option<DateTime<Utc>>,
+    pub(crate) official_text: Option<String>,
+    pub(crate) published_at: Option<DateTime<Utc>>,
     /// The method and the time of the newest capture.
     pub(crate) saved_method: Option<String>,
     pub(crate) saved_at: Option<DateTime<Utc>>,
@@ -193,6 +198,9 @@ from_row!(OwnerEvidence {
     relations,
     shown_text,
     shown_at,
+    official_at,
+    official_text,
+    published_at,
     saved_method,
     saved_at
 });
@@ -315,6 +323,7 @@ pub(crate) async fn owner_evidence(
 ) -> Result<Option<OwnerEvidence>, sqlx::Error> {
     let evidence: Option<OwnerEvidence> = sqlx::query_as(
         "select p.source_id, p.exported_at, p.export_text, p.relations, \
+                p.official_at, p.official_text, p.published_at, \
                 shown.post_text as shown_text, shown.captured_at as shown_at, \
                 saved.acquisition_method as saved_method, saved.captured_at as saved_at \
          from threads_archive.library_posts p \
@@ -355,11 +364,9 @@ pub(crate) async fn held_elsewhere(
              where user_ref = $1 and post_id = $2 and capture_id is distinct from $3) \
            or exists (select 1 from threads_archive.library_posts \
              join threads_archive.posts using (provider_post_id) \
-             where user_ref = $1 and post_id = $2 and data_export_id is not null) \
-           or exists (select 1 from threads_archive.posts post \
-             join threads_archive.accounts account on account.account_id = post.account_id \
-             where post.post_id = $2 and account.user_ref = $1 \
-               and account.account_id is distinct from $4)",
+             where user_ref = $1 and post_id = $2 \
+               and (data_export_id is not null \
+                    or (account_id is not null and account_id is distinct from $4)))",
     )
     .bind(owner)
     .bind(post_id)
@@ -376,7 +383,7 @@ pub(crate) async fn holding_of_capture(
     capture_id: Uuid,
 ) -> Result<Option<bool>, PersistenceError> {
     sqlx::query_scalar(
-        "select listed.data_export_id is not null or exists ( \
+        "select listed.data_export_id is not null or listed.account_id is not null or exists ( \
            select 1 from threads_archive.captures other \
            where other.user_ref = target.user_ref and other.capture_id <> target.capture_id \
              and split_part(other.canonical_url, '/', 6) = listed.provider_post_id) \
@@ -406,6 +413,64 @@ pub(crate) async fn remove_captured(
         .execute(connection)
         .await
         .map_err(PersistenceError::Query)?;
+    }
+    Ok(())
+}
+
+/// Stores the own post that the official API gave for an account of `owner`. Returns whether it said
+/// something new: a post, a text or a publication time. An answer without a text never erases one.
+pub(crate) async fn insert_official(
+    connection: &mut PgConnection,
+    owner: Uuid,
+    account_id: Uuid,
+    post: &crate::threads_api::OwnPost,
+) -> Result<bool, sqlx::Error> {
+    let stored = sqlx::query(
+        "insert into threads_archive.library_posts as known \
+         (source_id, user_ref, provider_post_id, permalink, collected_at, account_id, official_text, \
+          official_at, published_at, publish_due) \
+         values ($1, $2, $3, $4, now(), $5, $6, now(), $7, true) \
+         on conflict (user_ref, provider_post_id) do update set \
+         account_id = excluded.account_id, \
+         official_text = coalesce(excluded.official_text, known.official_text), \
+         official_at = excluded.official_at, published_at = excluded.published_at, \
+         publish_due = true \
+         where known.account_id is distinct from excluded.account_id \
+            or known.official_text is distinct from \
+               coalesce(excluded.official_text, known.official_text) \
+            or known.published_at is distinct from excluded.published_at",
+    )
+    .bind(source_identity(owner, post.permalink.as_str()))
+    .bind(owner)
+    .bind(&post.code)
+    .bind(post.permalink.as_str())
+    .bind(account_id)
+    .bind(&post.text)
+    .bind(post.published_at)
+    .execute(connection)
+    .await?;
+    Ok(stored.rows_affected() > 0)
+}
+
+/// Takes the evidence of an account out of the posts of its owner. A post that no capture and no
+/// data export holds leaves the list.
+pub(crate) async fn remove_official(
+    connection: &mut PgConnection,
+    account_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    for statement in [
+        "delete from threads_archive.library_posts listed \
+         where account_id = $1 and data_export_id is null and not exists ( \
+           select 1 from threads_archive.captures \
+           where user_ref = listed.user_ref \
+             and split_part(canonical_url, '/', 6) = listed.provider_post_id)",
+        "update threads_archive.library_posts set account_id = null, official_text = null, \
+         official_at = null, published_at = null, publish_due = false where account_id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(account_id)
+            .execute(&mut *connection)
+            .await?;
     }
     Ok(())
 }
@@ -454,16 +519,18 @@ from_row!(ExportRow {
     completeness_report
 });
 
-// Text and relations come from the owner's own row, never from the shared posts table, which holds
-// what any owner's export said last.
+// Text and relations come from the owner's own row, never from the shared posts table.
 macro_rules! post_query {
     ($text:literal, $rest:literal) => {
         concat!(
             "select p.source_id, p.permalink, p.collected_at, p.data_export_id, p.relations,
-                    coalesce(c.acquisition_method, 'data_export') as method,
-                    coalesce(c.saved_authority, 'export_observation') as saved_authority, ",
+                    case when p.account_id is not null then 'official_api'
+                         else coalesce(c.acquisition_method, 'data_export') end as method,
+                    case when p.account_id is not null then 'authoritative_platform_state'
+                         else coalesce(c.saved_authority, 'export_observation') end
+                      as saved_authority, ",
             $text,
-            " as text, shown.captured_at as shown_at
+            " as text, coalesce(p.official_at, shown.captured_at) as shown_at
              from threads_archive.library_posts p
              left join lateral (
                  select acquisition_method, saved_authority
@@ -497,7 +564,7 @@ macro_rules! export_query {
 /// One page of posts: owner, instant and identifier of the last key, row limit, excerpt length.
 /// The coalesced bounds keep the row comparison an index condition on the first page too.
 pub const POSTS_PAGE_QUERY: &str = post_query!(
-    "left(coalesce(p.export_text, shown.post_text), $5)",
+    "left(coalesce(p.official_text, p.export_text, shown.post_text), $5)",
     "where p.user_ref = $1
        and (p.collected_at, p.source_id)
            < (coalesce($2, 'infinity'::timestamptz),
@@ -515,7 +582,7 @@ pub const EXPORTS_PAGE_QUERY: &str = export_query!(
 );
 
 impl Database {
-    /// Reads one page of the captured and imported posts of `owner`, newest first.
+    /// Reads one page of the captured, imported and own posts of `owner`, newest first.
     ///
     /// # Errors
     ///
@@ -552,7 +619,7 @@ impl Database {
         source_id: Uuid,
     ) -> Result<Option<Post>, PersistenceError> {
         let row: Option<PostRow> = sqlx::query_as(post_query!(
-            "coalesce(p.export_text, shown.post_text)",
+            "coalesce(p.official_text, p.export_text, shown.post_text)",
             "where p.source_id = $1 and p.user_ref = $2"
         ))
         .bind(source_id)

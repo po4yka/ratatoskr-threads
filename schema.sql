@@ -44,17 +44,18 @@ create table threads_archive.accounts (
     user_ref            uuid        not null,
     provider_account_id text        not null,
     username            text        not null,
-    account_type        text        not null,
     connection_status   text        not null,
     scopes              text        not null,
     connected_at        timestamptz not null,
     updated_at          timestamptz not null default now(),
     constraint accounts_provider_account_id_key unique (provider_account_id),
-    constraint accounts_account_type_check
-        check (account_type in ('personal', 'creator', 'business')),
     constraint accounts_connection_status_check
-        check (connection_status in ('connected', 'reauthorization_required', 'revoked'))
+        check (connection_status in ('connected', 'reauthorization_required', 'disconnected'))
 );
+
+-- A user has one connection at a time, so a command names only the user.
+create unique index accounts_one_connection_idx on threads_archive.accounts (user_ref)
+    where connection_status <> 'disconnected';
 
 comment on table threads_archive.accounts is
     'Connected Threads accounts. user_ref names the Ratatoskr owner and crosses no schema.';
@@ -63,27 +64,29 @@ comment on table threads_archive.accounts is
 -- credentials
 -- ---------------------------------------------------------------------------------------------
 --
--- Provider token material, encrypted inside this bounded context. No column holds plaintext.
+-- The provider token of a connection, encrypted inside this bounded context. No column holds
+-- plaintext. Threads has no second token for the refresh: the token refreshes itself.
 
 create table threads_archive.credentials (
-    credential_id             uuid        primary key,
-    account_id                uuid        not null,
-    access_token_ciphertext   bytea       not null,
-    token_version             integer     not null,
-    scopes                    text        not null,
-    refresh_token_ciphertext  bytea,
-    expires_at                timestamptz,
-    rotated_at                timestamptz,
-    created_at                timestamptz not null default now(),
+    credential_id           uuid        primary key,
+    account_id              uuid        not null,
+    access_token_ciphertext bytea       not null,
+    expires_at              timestamptz not null,
+    refresh_after           timestamptz not null,
+    created_at              timestamptz not null default now(),
+    constraint credentials_account_id_key unique (account_id),
     constraint credentials_account_id_fkey foreign key (account_id)
         references threads_archive.accounts (account_id)
 );
 
 comment on table threads_archive.credentials is
-    'Encrypted OAuth token material for one account. Ciphertext only, versioned for rotation.';
+    'The encrypted OAuth token of one account. A new token gets a new credential_id, so an answer '
+    'about an earlier token changes nothing.';
+comment on column threads_archive.credentials.refresh_after is
+    'When the next refresh is tried. A failed try moves it, and expires_at is the end.';
 
--- Non-secret credential lifecycle evidence. Revocation deletes the matching credential row but
--- retains this event so operators can explain the account state without retaining token material.
+-- Non-secret credential lifecycle evidence. It outlives the credential row, so that an operator can
+-- explain the account state without the token.
 create table threads_archive.credential_audit (
     audit_id    uuid        primary key,
     account_id  uuid        not null,
@@ -92,40 +95,24 @@ create table threads_archive.credential_audit (
     constraint credential_audit_account_id_fkey foreign key (account_id)
         references threads_archive.accounts (account_id),
     constraint credential_audit_event_kind_check
-        check (event_kind in ('connected', 'refreshed', 'revoked', 'reauthorization_required'))
+        check (event_kind in
+            ('connected', 'refreshed', 'disconnected', 'reauthorization_required'))
 );
 
 comment on table threads_archive.credential_audit is
     'Non-secret official OAuth lifecycle evidence. Never contains token values or ciphertext.';
 
-create table threads_archive.account_budgets (
-    account_id     uuid        not null,
-    endpoint_class text        not null,
-    remaining      integer     not null,
-    resets_at      timestamptz,
-    request_id     text,
-    observed_at    timestamptz not null default now(),
-    primary key (account_id, endpoint_class),
-    constraint account_budgets_account_id_fkey foreign key (account_id)
-        references threads_archive.accounts (account_id),
-    constraint account_budgets_endpoint_class_check check (length(endpoint_class) between 1 and 64),
-    constraint account_budgets_remaining_check check (remaining >= 0),
-    constraint account_budgets_request_id_check check (request_id is null or length(request_id) <= 256)
-);
-
-comment on table threads_archive.account_budgets is
-    'Non-secret official API budget observations; budget state never authorizes a product capability.';
-
 create table threads_archive.account_sync_checkpoints (
-    account_id  uuid primary key,
-    watermark   text,
-    updated_at  timestamptz not null default now(),
+    account_id  uuid        primary key,
+    listed_at   timestamptz,
+    next_run_at timestamptz not null default now(),
     constraint account_sync_checkpoints_account_id_fkey foreign key (account_id)
         references threads_archive.accounts (account_id)
 );
 
 comment on table threads_archive.account_sync_checkpoints is
-    'The last completed opaque official own-content scan watermark per account; partial scans never update it.';
+    'When the last complete listing of the own posts of an account began, null before the first one, '
+    'and when the next run is due. A listing that stops half-way does not change listed_at.';
 
 -- ---------------------------------------------------------------------------------------------
 -- raw_objects
@@ -142,6 +129,9 @@ create table threads_archive.raw_objects (
     byte_size     bigint      not null,
     media_type    text        not null,
     observed_at   timestamptz not null,
+    account_id    uuid,
+    constraint raw_objects_account_id_fkey foreign key (account_id)
+        references threads_archive.accounts (account_id),
     constraint raw_objects_object_kind_check
         check (object_kind in
             ('api_response', 'export_archive', 'export_section', 'unknown_export_record',
@@ -150,24 +140,25 @@ create table threads_archive.raw_objects (
 
 comment on table threads_archive.raw_objects is
     'Content-addressed raw evidence. Bodies live in the BlobStore; rows reference them.';
+comment on column threads_archive.raw_objects.account_id is
+    'The account whose token got an answer of the official API. The answer goes with the account.';
+
+create index raw_objects_account_idx on threads_archive.raw_objects (account_id, content_hash)
+    where account_id is not null;
 
 -- ---------------------------------------------------------------------------------------------
 -- posts
 -- ---------------------------------------------------------------------------------------------
 --
--- One row for each provider post, shared by every owner who holds it: own posts and replies from the
--- official lane, posts of a Data Export, and posts that somebody captured. A text that a browser
--- showed is not here, because only the owner of that capture may see it.
+-- One row for each provider post, shared by every owner who holds it: own posts from the official
+-- lane, posts of a Data Export, and posts that somebody captured. No text is here, because each text
+-- is the evidence of one owner. The provenance is that of the first observation.
 
 create table threads_archive.posts (
     post_id            uuid        primary key,
-    account_id         uuid,
     provider_post_id   text,
     permalink          text        not null,
     post_kind          text        not null,
-    text_content       text,
-    published_at       timestamptz,
-    edited_at          timestamptz,
     acquisition_method text        not null,
     saved_authority    text        not null,
     upstream_status    text        not null,
@@ -175,8 +166,6 @@ create table threads_archive.posts (
     updated_at         timestamptz not null default now(),
     constraint posts_provider_post_id_key unique (provider_post_id),
     constraint posts_permalink_key unique (permalink),
-    constraint posts_account_id_fkey foreign key (account_id)
-        references threads_archive.accounts (account_id),
     constraint posts_post_kind_check
         check (post_kind in ('post', 'reply', 'repost', 'quote')),
     constraint posts_acquisition_method_check
@@ -455,23 +444,50 @@ create table threads_archive.library_posts (
     export_text      text,
     exported_at      timestamptz,
     relations        jsonb       not null default '[]',
+    account_id       uuid,
+    official_text    text,
+    official_at      timestamptz,
+    published_at     timestamptz,
+    publish_due      boolean     not null default false,
     constraint library_posts_user_post_key unique (user_ref, provider_post_id),
     constraint library_posts_data_export_id_fkey foreign key (data_export_id)
-        references threads_archive.export_runs (run_id)
+        references threads_archive.export_runs (run_id),
+    constraint library_posts_account_id_fkey foreign key (account_id)
+        references threads_archive.accounts (account_id),
+    constraint library_posts_official_evidence_names_its_account
+        check ((account_id is null) = (official_at is null)
+               and (account_id is not null
+                    or (official_text is null and published_at is null and not publish_due)))
 );
+
+create index library_posts_account_idx on threads_archive.library_posts (account_id)
+    where account_id is not null;
+
+-- The own posts whose fact still has to go, newest first.
+create index library_posts_publish_due_idx
+    on threads_archive.library_posts (account_id, published_at desc nulls last, source_id)
+    where publish_due;
 
 create index library_posts_owner_idx
     on threads_archive.library_posts (user_ref, collected_at desc, source_id desc);
 
 comment on table threads_archive.library_posts is
-    'Each captured or imported post of an owner once, under its social_source_id. collected_at and '
+    'Each captured, imported or own post of an owner once, under its social_source_id. collected_at and '
     'source_id order the list and never change.';
 comment on column threads_archive.library_posts.data_export_id is
-    'The first data export of this owner that named the post; null while only a capture holds it.';
+    'The first data export of this owner that named the post; null without one.';
 comment on column threads_archive.library_posts.export_text is
     'The text from the data exports of this owner. It wins over the text of a capture.';
 comment on column threads_archive.library_posts.exported_at is
     'When the newest data export of this owner that named the post was received.';
+comment on column threads_archive.library_posts.account_id is
+    'The connected account of this owner that published the post, as the official API said.';
+comment on column threads_archive.library_posts.official_text is
+    'The text from the official API. It wins over every other text.';
+comment on column threads_archive.library_posts.official_at is
+    'When the official API first gave this text and this publication time.';
+comment on column threads_archive.library_posts.publish_due is
+    'The official evidence is stored and its fact was not queued yet: each run queues a few.';
 comment on column threads_archive.library_posts.relations is
     'The relations that this owner''s captures and data exports observed, never those of another owner.';
 
@@ -518,7 +534,8 @@ create table threads_archive.outbox (
         check (subject in ('evt.platform.operation.reported.v1',
                            'evt.social.source.captured.v1',
                            'evt.social.source.updated.v1',
-                           'evt.social.source.removed.v1')),
+                           'evt.social.source.removed.v1',
+                           'evt.platform.notification.raised.v1')),
     constraint outbox_ack_outcome_check
         check (ack_outcome in ('applied', 'refused')),
     constraint outbox_resend_count_is_not_negative

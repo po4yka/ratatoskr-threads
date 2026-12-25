@@ -57,6 +57,9 @@ UMask=0077
 # without it this process cannot reach its own nkey seed. `Group=` sets the primary group only.
 SupplementaryGroups=ratatoskr
 ReadOnlyPaths=/etc/ratatoskr/threads.nkey
+# RATATOSKR__STORAGE__RAW_OBJECT_ROOT, the only place that the service writes. The `-` lets the unit
+# start before the directory exists, because only the own posts of a connected account need it.
+ReadWritePaths=-/mnt/nvme/ratatoskr/blobs/ratatoskr-threads
 
 [Install]
 WantedBy=ratatoskr.target

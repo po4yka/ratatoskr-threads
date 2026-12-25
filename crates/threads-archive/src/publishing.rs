@@ -260,21 +260,19 @@ struct Shown {
 
 /// Chooses the evidence. A text of the official API wins, then one of a data export, because the
 /// provider gave both. Then comes the newest text that a browser of the owner showed.
-fn choose(
-    post: &StoredPost,
-    evidence: Option<&OwnerEvidence>,
-    post_id: Uuid,
-) -> Result<Shown, PublishError> {
+fn choose(evidence: Option<&OwnerEvidence>, post_id: Uuid) -> Result<Shown, PublishError> {
     let shown_at = evidence.and_then(|evidence| evidence.shown_at);
     // The clock of a device can run ahead. A text of the provider must still be the newer one.
     let not_before_shown = |at: DateTime<Utc>| shown_at.map_or(at, |shown| shown.max(at));
-    let official = post.official.then(|| Shown {
-        text: post.official_text.clone(),
-        acquisition: AcquisitionMethod::OfficialApi,
-        saved_authority: SavedAuthority::AuthoritativePlatformState,
-        observed_at: not_before_shown(post.updated_at),
-        raw_kind: Some("api_response"),
-        availability: UpstreamAvailability::Available,
+    let official = evidence.and_then(|evidence| {
+        Some(Shown {
+            text: evidence.official_text.clone(),
+            acquisition: AcquisitionMethod::OfficialApi,
+            saved_authority: SavedAuthority::AuthoritativePlatformState,
+            observed_at: not_before_shown(evidence.official_at?),
+            raw_kind: Some("api_response"),
+            availability: UpstreamAvailability::Available,
+        })
     });
     let exported = evidence.and_then(|evidence| {
         Some(Shown {
@@ -335,9 +333,9 @@ async fn build_snapshot(
     cause: Cause,
 ) -> Result<SocialSourceSnapshot, PublishError> {
     let invalid = |error: &dyn std::fmt::Display| violation(post_id, error);
-    let post = load_post(connection, owner, post_id).await?;
+    let post = load_post(connection, post_id).await?;
     let evidence = library::owner_evidence(connection, owner, &post.provider_post_id).await?;
-    let shown = choose(&post, evidence.as_ref(), post_id)?;
+    let shown = choose(evidence.as_ref(), post_id)?;
     let social_source_id = ensure_source(
         connection,
         owner,
@@ -352,17 +350,11 @@ async fn build_snapshot(
         ),
     )
     .await?;
-    let relations = if post.official {
-        load_relations(connection, post_id).await?
-    } else {
-        evidence
-            .iter()
-            .flat_map(|evidence| &evidence.relations.0)
-            .map(|relation| {
-                social_relation(&relation.relation_kind, &relation.target_post_id, post_id)
-            })
-            .collect::<Result<_, _>>()?
-    };
+    let relations = evidence
+        .iter()
+        .flat_map(|evidence| &evidence.relations.0)
+        .map(|relation| social_relation(&relation.relation_kind, &relation.target_post_id, post_id))
+        .collect::<Result<Vec<_>, _>>()?;
     let content_digest = content_digest(shown.text.as_deref(), &relations, post_id)?;
     let text = shown
         .text
@@ -383,8 +375,9 @@ async fn build_snapshot(
         permalink: Some(PostPermalink::parse(&post.permalink).map_err(|error| invalid(&error))?),
         owner: TenantRef::parse(&format!("user:{owner}")).map_err(|error| invalid(&error))?,
         author: None,
-        published_at: post
-            .published_at
+        published_at: evidence
+            .as_ref()
+            .and_then(|evidence| evidence.published_at)
             .map(|value| timestamp(value, post_id))
             .transpose()?,
         captured_at: timestamp(shown.observed_at, post_id)?,
@@ -433,50 +426,29 @@ fn missing_text(operation_id: Uuid) -> Result<WarningEnvelope, PublishError> {
 struct StoredPost {
     provider_post_id: String,
     permalink: String,
-    /// The text, when the official API gave it for an account of the owner.
-    official_text: Option<String>,
-    /// Whether the row is an official observation of an account of the owner.
-    official: bool,
-    /// When the provider published the post, from an official observation of the owner.
-    published_at: Option<DateTime<Utc>>,
-    updated_at: DateTime<Utc>,
 }
 
 library::from_row!(StoredPost {
     provider_post_id,
-    permalink,
-    official_text,
-    official,
-    published_at,
-    updated_at
+    permalink
 });
 
-/// Reads the shared record of a post. What an official observation adds counts for its owner only.
+/// Reads the shared record of a post. It holds no text and no state of an owner.
 async fn load_post(
     connection: &mut PgConnection,
-    owner: Uuid,
     post_id: Uuid,
 ) -> Result<StoredPost, PublishError> {
     sqlx::query_as(
-        "select provider_post_id, permalink, own.official, updated_at, \
-                case when own.official and text_content ~ '\\S' then text_content end \
-                  as official_text, \
-                case when own.official then published_at end as published_at \
-         from threads_archive.posts post cross join lateral ( \
-           select post.acquisition_method = 'official_api' and exists ( \
-             select 1 from threads_archive.accounts account \
-             where account.account_id = post.account_id and account.user_ref = $2) as official) own \
-         where post.post_id = $1",
+        "select provider_post_id, permalink from threads_archive.posts where post_id = $1",
     )
     .bind(post_id)
-    .bind(owner)
-    .fetch_optional(&mut *connection)
+    .fetch_optional(connection)
     .await?
     .ok_or(PublishError::NothingToPublish(post_id))
 }
 
-/// The newest raw object of a kind behind a post. An export archive counts only for the owner who
-/// supplied it.
+/// The newest raw object of a kind behind a post. An answer of the official API counts only for the
+/// owner of its account, and an export archive only for the owner who supplied it.
 async fn load_raw(
     connection: &mut PgConnection,
     owner: Uuid,
@@ -491,6 +463,9 @@ async fn load_raw(
            and (raw.object_kind <> 'export_archive' or exists ( \
              select 1 from threads_archive.export_runs run \
              where run.user_ref = $2 and run.archive_hash = raw.content_hash)) \
+           and (raw.object_kind <> 'api_response' or exists ( \
+             select 1 from threads_archive.accounts account \
+             where account.user_ref = $2 and account.account_id = raw.account_id)) \
          order by revision.observed_at desc, revision.revision_id desc limit 1",
     )
     .bind(post_id)
@@ -507,23 +482,6 @@ async fn load_raw(
         })
     })
     .transpose()
-}
-
-async fn load_relations(
-    connection: &mut PgConnection,
-    post_id: Uuid,
-) -> Result<Vec<SocialRelation>, PublishError> {
-    let relation_rows: Vec<(String, String)> = sqlx::query_as(
-        "select relation_kind, target_provider_post_id from threads_archive.post_relations \
-         where referencing_post_id = $1 order by relation_kind, target_provider_post_id",
-    )
-    .bind(post_id)
-    .fetch_all(&mut *connection)
-    .await?;
-    relation_rows
-        .into_iter()
-        .map(|(kind, target)| social_relation(&kind, &target, post_id))
-        .collect()
 }
 
 fn social_relation(
