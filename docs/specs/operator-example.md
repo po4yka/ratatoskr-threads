@@ -23,14 +23,28 @@ service refuses to start without their files.
 - The unit runs `/usr/local/bin/ratatoskr-threads-archive` as the user and group `ratatoskr-threads`, with
   `/etc/ratatoskr/threads.conf` as its environment. It runs `check-config` first, so an invalid configuration
   stops the start.
-- `SupplementaryGroups=ratatoskr` lets the process reach `/etc/ratatoskr` and the log directory. The user, the
-  groups and the directories belong to the host, and the unit does not create them.
+- `SupplementaryGroups=ratatoskr` lets the process reach `/etc/ratatoskr` and the log directory. The shared
+  group and the directories belong to the host, and the unit does not create them.
 - The process writes only the raw object directory, which the operator creates. The unit starts without it too,
-  because only the own posts need it. Its output goes to
+  but then each Data Export is refused and no own post is read. Its output goes to
   `/mnt/nvme/ratatoskr/logs/threads.log`.
 - systemd starts the process again 10 seconds after any exit. `TimeoutStopSec=35s` is longer than the default
   shutdown window of 10 seconds; raise both together.
 - The unit is part of `ratatoskr.target`.
+
+## `deploy/sysusers.d/ratatoskr-threads.conf`
+
+A `systemd-sysusers` entry for the user and the group of the unit, `ratatoskr-threads`. The user has no home and no
+shell, and the host chooses the number. The host installs the file as `/usr/lib/sysusers.d/ratatoskr-threads.conf`.
+
+## The binary
+
+CI publishes the binary of each commit on `main` for `linux/arm64` as
+`ghcr.io/po4yka/ratatoskr-threads:sha-<commit>`. The rules are in
+[`release-artifacts`](https://github.com/po4yka/ratatoskr-workspace/blob/main/docs/specs/release-artifacts.md). Before that,
+the same commit passes the gate, and the `artifact` job starts the binary on `aarch64` with PostgreSQL and NATS, waits
+for `/health/ready`, sends SIGTERM and expects exit code 0. The job configures no Threads app, so it says nothing about
+the API of Meta.
 
 ## `deploy/postgres/role.sql`
 

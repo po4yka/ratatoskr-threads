@@ -5,9 +5,14 @@
 
 /// A file of `deploy/systemd`.
 fn deploy_file(name: &str) -> String {
+    shipped(&format!("deploy/systemd/{name}"))
+}
+
+/// A file of the repository.
+fn shipped(path: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../deploy/systemd")
-        .join(name);
+        .join("../..")
+        .join(path);
     std::fs::read_to_string(&path).expect("the deploy file ships")
 }
 
@@ -50,6 +55,19 @@ fn the_unit_runs_the_binary_with_the_shipped_configuration() {
     );
     assert_eq!(values(&unit, "PartOf"), ["ratatoskr.target"]);
     assert_eq!(values(&unit, "WantedBy"), ["ratatoskr.target"]);
+}
+
+#[test]
+fn the_shipped_user_is_the_one_of_the_unit() {
+    let entries = shipped("deploy/sysusers.d/ratatoskr-threads.conf");
+    let users: Vec<Vec<&str>> = entries
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| line.split_whitespace().take(3).collect())
+        .collect();
+    // `u` also creates the group of the same name. `-` leaves the number to the host.
+    let user = values(&deploy_file("ratatoskr-threads.service"), "User").concat();
+    assert_eq!(users, [["u", user.as_str(), "-"]]);
 }
 
 #[test]
