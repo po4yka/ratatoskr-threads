@@ -15,13 +15,13 @@ use uuid::Uuid;
 const REMOVED: &str = "evt.social.source.removed.v1";
 const CAPTURED: &str = "evt.social.source.captured.v1";
 
-/// A resolved capture of `owner` over a post of its own, with its social source.
+/// A capture of `owner` over a post of its own, with its social source.
 async fn capture_with_source(pool: &PgPool, owner: Uuid, label: &str) -> (Uuid, Uuid, Uuid) {
     let (post_id, capture_id, source_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     sqlx::query(
         "insert into threads_archive.posts \
          (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, \
-          upstream_status) values ($1, $2, $3, 'post', 'public_resolution', \
+          upstream_status) values ($1, $2, $3, 'post', 'share_extension', \
           'explicit_user_capture', 'active')",
     )
     .bind(post_id)
@@ -33,9 +33,9 @@ async fn capture_with_source(pool: &PgPool, owner: Uuid, label: &str) -> (Uuid, 
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, status, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at) \
          values ($1, $2, $3, $4, $5, $5, 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', 'resolved', now())",
+          'ios_share_extension', now())",
     )
     .bind(capture_id)
     .bind(owner)
@@ -59,8 +59,8 @@ async fn capture_with_source(pool: &PgPool, owner: Uuid, label: &str) -> (Uuid, 
     (post_id, capture_id, source_id)
 }
 
-/// Queues a captured fact of `owner` with `correlation`.
-async fn insert_fact(pool: &PgPool, owner: Uuid, correlation: &str) -> Uuid {
+/// Queues a captured fact of `owner` about `source`.
+async fn insert_fact(pool: &PgPool, owner: Uuid, source: Uuid) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "insert into threads_archive.outbox (message_id, subject, payload) values ($1, $2, $3)",
@@ -69,7 +69,7 @@ async fn insert_fact(pool: &PgPool, owner: Uuid, correlation: &str) -> Uuid {
     .bind(CAPTURED)
     .bind(serde_json::json!({
         "tenant_id": format!("user:{owner}"),
-        "correlation_id": correlation,
+        "aggregate_id": format!("social_source:{source}"),
     }))
     .execute(pool)
     .await
@@ -106,14 +106,10 @@ async fn a_later_capture_deletion_keeps_an_earlier_unacknowledged_removal() {
     let pool = test.database.pool();
     let owner = Uuid::now_v7();
     let (_, first_capture, _) = capture_with_source(pool, owner, "first").await;
-    let (second_post, second_capture, _) = capture_with_source(pool, owner, "second").await;
-    // A fact filed under the capture the later deletion removes, so that deletion does run its
-    // outbox cleanup over rows.
-    let captured_fact = insert_fact(pool, owner, &format!("capture:{second_capture}")).await;
-    let imported_fact = insert_fact(pool, owner, &format!("post:{second_post}")).await;
-    // The archive shares a post between owners, so the fact of another owner has the same
-    // correlation.
-    let foreign_fact = insert_fact(pool, Uuid::now_v7(), &format!("post:{second_post}")).await;
+    let (_, second_capture, second_source) = capture_with_source(pool, owner, "second").await;
+    let first_fact = insert_fact(pool, owner, second_source).await;
+    let second_fact = insert_fact(pool, owner, second_source).await;
+    let foreign_fact = insert_fact(pool, Uuid::now_v7(), second_source).await;
 
     delete(&test, owner, DeletionTarget::Capture(first_capture)).await;
     let earlier = removals(pool).await;
@@ -142,7 +138,7 @@ async fn a_later_capture_deletion_keeps_an_earlier_unacknowledged_removal() {
     let facts: Vec<Uuid> = sqlx::query_scalar(
         "select message_id from threads_archive.outbox where message_id = any($1)",
     )
-    .bind([captured_fact, imported_fact, foreign_fact])
+    .bind([first_fact, second_fact, foreign_fact])
     .fetch_all(pool)
     .await
     .expect("reading the facts");

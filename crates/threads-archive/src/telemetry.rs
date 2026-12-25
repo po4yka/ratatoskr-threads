@@ -50,24 +50,12 @@ pub struct LifecycleMetricDescriptor {
 pub const fn lifecycle_metric_descriptors() -> &'static [LifecycleMetricDescriptor] {
     &[
         LifecycleMetricDescriptor {
-            name: "threads_media_admission_total",
-            labels: &["outcome", "reason"],
-        },
-        LifecycleMetricDescriptor {
             name: "threads_deletion_operations_total",
             labels: &["target", "outcome"],
         },
         LifecycleMetricDescriptor {
             name: "threads_blob_deletion_attempts_total",
             labels: &["outcome", "failure_class"],
-        },
-        LifecycleMetricDescriptor {
-            name: "threads_reresolution_attempts_total",
-            labels: &["outcome", "reason"],
-        },
-        LifecycleMetricDescriptor {
-            name: "threads_reresolution_duration_seconds",
-            labels: &["outcome"],
         },
         LifecycleMetricDescriptor {
             name: "threads_export_reprocessing_total",
@@ -83,16 +71,12 @@ pub const fn lifecycle_metric_descriptors() -> &'static [LifecycleMetricDescript
 /// Closed lifecycle operation vocabulary used as metric label values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleOperation {
-    /// Provider-media policy admission.
-    MediaAdmission,
     /// Capture-target owner deletion.
     CaptureDeletion,
     /// Connection-target owner deletion.
     ConnectionDeletion,
     /// Digest-verified `BlobStore` cleanup.
     BlobDeletion,
-    /// Public capture re-resolution.
-    ReResolution,
     /// Read-only retained-export reprocessing.
     ExportDryRun,
     /// Mutating retained-export reprocessing.
@@ -137,10 +121,6 @@ pub fn record_lifecycle_outcome(
 ) {
     let outcome = outcome.as_str();
     match operation {
-        LifecycleOperation::MediaAdmission => {
-            counter!("threads_media_admission_total", "outcome" => outcome, "reason" => "bounded")
-                .increment(1);
-        }
         LifecycleOperation::CaptureDeletion | LifecycleOperation::ConnectionDeletion => {
             let target = if operation == LifecycleOperation::CaptureDeletion {
                 "capture"
@@ -153,14 +133,6 @@ pub fn record_lifecycle_outcome(
         LifecycleOperation::BlobDeletion => {
             counter!("threads_blob_deletion_attempts_total", "outcome" => outcome, "failure_class" => "bounded")
                 .increment(1);
-        }
-        LifecycleOperation::ReResolution => {
-            counter!("threads_reresolution_attempts_total", "outcome" => outcome, "reason" => "bounded")
-                .increment(1);
-            if let Some(duration) = duration_seconds {
-                histogram!("threads_reresolution_duration_seconds", "outcome" => outcome)
-                    .record(duration);
-            }
         }
         LifecycleOperation::ExportDryRun | LifecycleOperation::ExportApply => {
             let mode = if operation == LifecycleOperation::ExportDryRun {

@@ -34,6 +34,6 @@ Every other input fails with a typed error that names the first broken rule, and
 | ASCII, percent-encoding | a non-ASCII character or a `%` in the authority, the handle or the path |
 | Port | any port except `80` and `443` |
 | Host | another host, or a subdomain of an accepted one |
-| Short form | `/t/<code>`, which only the public-resolution lane could resolve |
+| Short form | `/t/<code>`, which only a request to Threads could resolve |
 | Path shape | a profile URL, or no `/post/` segment |
 | Handle or post code | empty, too long (31 or 129 characters) or a character outside the grammar |

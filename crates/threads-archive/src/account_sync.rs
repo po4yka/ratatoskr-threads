@@ -3,8 +3,8 @@
 use crate::Database;
 use crate::oauth::CapabilityAvailability;
 use crate::permalink::Permalink;
-use crate::public_resolution::{PublicResolutionError, RawObjectStore};
-use crate::publishing;
+use crate::publishing::{self, Cause};
+use crate::raw_objects::{RawObjectError, RawObjectStore};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -67,7 +67,7 @@ pub enum OwnAccountSyncError {
     Persistence(#[source] sqlx::Error),
     /// Immutable raw observation storage failed.
     #[error(transparent)]
-    Raw(#[from] PublicResolutionError),
+    Raw(#[from] RawObjectError),
 }
 
 /// Durable own-account synchronization over the service-owned archive database.
@@ -147,7 +147,7 @@ async fn checkpoint(
 
 async fn record_raw(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    raw: crate::public_resolution::StoredRaw,
+    raw: crate::raw_objects::StoredRaw,
 ) -> Result<Uuid, OwnAccountSyncError> {
     let raw_object_id = Uuid::now_v7();
     sqlx::query(
@@ -209,7 +209,7 @@ async fn record_post(
     .await
     .map_err(OwnAccountSyncError::Persistence)?;
     record_reply_relation(transaction, post_id, post).await?;
-    append_source_facts(transaction, account_id, post_id).await
+    append_source_fact(transaction, account_id, post_id).await
 }
 
 async fn record_reply_relation(
@@ -243,28 +243,22 @@ async fn record_reply_relation(
     Ok(())
 }
 
-async fn append_source_facts(
+/// Publishes the observation to the owner of the account. Another owner who captured the post keeps
+/// what their own evidence says.
+async fn append_source_fact(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: Uuid,
     post_id: Uuid,
 ) -> Result<(), OwnAccountSyncError> {
-    let capture_ids: Vec<Uuid> =
-        sqlx::query_scalar("select capture_id from threads_archive.captures where post_id = $1")
-            .bind(post_id)
-            .fetch_all(&mut **transaction)
+    let owner: Uuid =
+        sqlx::query_scalar("select user_ref from threads_archive.accounts where account_id = $1")
+            .bind(account_id)
+            .fetch_one(&mut **transaction)
             .await
             .map_err(OwnAccountSyncError::Persistence)?;
-    if capture_ids.is_empty() {
-        publishing::append_official_fact(transaction, account_id, post_id)
-            .await
-            .map_err(|error| publish_error(&error))?;
-        return Ok(());
-    }
-    for capture_id in capture_ids {
-        publishing::append_fact(transaction, capture_id)
-            .await
-            .map_err(|error| publish_error(&error))?;
-    }
+    publishing::publish(transaction, owner, post_id, Cause::Post, None)
+        .await
+        .map_err(|error| publish_error(&error))?;
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! A Platform-shaped Threads command shared by the capture-resolution integration tests.
+//! A Platform-shaped Threads command shared by the integration tests.
 
 use ratatoskr_event_envelope::{
     CommandEnvelope, CommandPayload as _, EnvelopeSchemaVersion, ProducerName,
@@ -44,6 +44,7 @@ pub(crate) fn command_with(
         provider,
         acquisition: AcquisitionMethod::BrowserExtension,
         saved_authority: SavedAuthority::ExplicitUserCapture,
+        text: None,
         extensions: Extensions::new(),
     };
     let aggregate =

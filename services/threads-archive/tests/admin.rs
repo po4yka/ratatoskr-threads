@@ -68,7 +68,7 @@ async fn get_status(
 /// A process whose one supervised task works.
 fn ready_state() -> Arc<RuntimeState> {
     let tasks = Readiness::new();
-    tasks.component("resolver").ready();
+    tasks.component("relay").ready();
     Arc::new(RuntimeState::new(tasks))
 }
 
@@ -164,10 +164,10 @@ async fn readiness_is_503_before_startup_200_after_and_503_while_draining() {
 #[tokio::test]
 async fn a_supervised_task_that_stops_withdraws_readiness_until_it_works_again() {
     let tasks = Readiness::new();
-    let (resolver, bus) = (tasks.component("resolver"), tasks.component("bus"));
+    let (relay, bus) = (tasks.component("relay"), tasks.component("bus"));
     let state = Arc::new(RuntimeState::new(tasks));
     state.mark_startup_complete();
-    resolver.ready();
+    relay.ready();
     let waiting = get_status(Arc::clone(&state), noop_metrics(), "/health/ready").await;
     assert_eq!(waiting.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -175,14 +175,14 @@ async fn a_supervised_task_that_stops_withdraws_readiness_until_it_works_again()
         "{\"state\":\"not_ready\",\"role\":\"archive\",\"checks\":[\
          {\"name\":\"bus\",\"state\":\"fail\",\"reason\":\"starting\"},\
          {\"name\":\"drain\",\"state\":\"pass\"},\
-         {\"name\":\"resolver\",\"state\":\"pass\"},\
+         {\"name\":\"relay\",\"state\":\"pass\"},\
          {\"name\":\"startup\",\"state\":\"pass\"}]}"
     );
 
     bus.ready();
     let up = get_status(Arc::clone(&state), noop_metrics(), "/health/ready").await;
     assert_eq!(up.status, StatusCode::OK, "{}", up.body);
-    resolver.down("restarting");
+    relay.down("restarting");
     let stopped = get_status(state, noop_metrics(), "/health/ready").await;
     assert_eq!(stopped.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(

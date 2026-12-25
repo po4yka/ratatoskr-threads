@@ -1,7 +1,7 @@
 # Ratatoskr Threads Agent Instructions
 
-This repository owns Threads accounts, explicit captures, public resolution, post relations and Data
-Export imports. It builds one service, `ratatoskr-threads-archive`. `README.md` (Project status) and
+This repository owns Threads accounts, explicit captures, post relations and Data Export
+imports. It builds one service, `ratatoskr-threads-archive`. `README.md` (Project status) and
 `DEVELOPMENT.md` say what runs today. A more specific `AGENTS.md` below may tighten these rules.
 
 ## Working agreements
@@ -118,7 +118,7 @@ need `nats-server` on `PATH`. The full gate is in `DEVELOPMENT.md` ("Rust — al
 ## Ownership
 
 This service owns Threads account links, credentials, scopes and capabilities, own posts and replies,
-post relations, captures and their resolution, acquisition and authority, Data Export runs, parser
+post relations, captures and their text, acquisition and authority, Data Export runs, parser
 versions and raw archives, upstream availability, its inbox and outbox, and references to analyses.
 
 It does not own Platform sessions, local collections and tags, analysis or search
@@ -134,13 +134,13 @@ state. Telegram is an explicit-capture client, like a share target or the browse
 3. A capture proves that the user saved the post to Ratatoskr at `captured_at`. It does not prove
    native Saved membership, and deleting it does not prove a native unsave. No supported API reads the
    native Saved list, so that state stays `unknown` in every field, event and text.
-4. Use only official APIs and supported public resolution. Do not add server-side browser login,
+4. Use only official APIs, and ask the provider nothing for a capture. Do not add server-side browser login,
    passwords or MFA secrets, cookies, private endpoints, anti-bot bypass or uncontrolled background
    crawling. An experimental local connector needs its own ADR, and cannot weaken these rules.
 5. Do not bypass privacy, login, age, region or block controls. Keep the permalink, capture time,
    optional note and an explicit unavailable state instead.
 6. The absence of a category or object in one export does not prove deletion. Neither does a partial
-   API or resolver answer, a lost scope or a lost connection.
+   API answer, a lost scope or a lost connection.
 7. Tokens stay encrypted and versioned in this service. They never enter an event, a log, an error, a
    client response, a cache key or another service.
 8. Every account, capture, export and source read is scoped to its internal owner.
@@ -156,11 +156,11 @@ state. Telegram is an explicit-capture client, like a share target or the browse
 15. Write only to `threads_archive`, with no foreign key to another schema. The persistence
     vocabulary is these tables, no more and no fewer; a schema change updates this list: `accounts`,
     `credentials`, `credential_audit`, `account_budgets`, `account_sync_checkpoints`, `raw_objects`,
-    `posts`, `post_revisions`, `post_relations`, `media`, `captures`, `capture_resolutions`,
+    `posts`, `post_revisions`, `post_relations`, `captures`,
     `social_sources`, `social_source_revisions`, `social_analysis_links`, `export_runs`,
-    `export_records`, `library_posts`, `tombstones`, `outbox`, `inbox`, `deletion_operations`,
-    `deletion_effects`, `local_source_removals`, `blob_deletion_tasks`, `reresolution_runs`,
-    `reresolution_items`, `export_reprocessing_runs`, `export_reprocessing_items`.
+    `export_records`, `library_posts`, `outbox`, `inbox`, `deletion_operations`,
+    `deletion_effects`, `local_source_removals`, `blob_deletion_tasks`,
+    `export_reprocessing_runs`, `export_reprocessing_items`.
 16. Keep private text, notes and raw archives out of logs, and names, text and URLs out of metrics.
 
 ## Where the detailed rules are
@@ -170,7 +170,7 @@ state. Telegram is an explicit-capture client, like a share target or the browse
 | Accounts, OAuth or own posts | [Official account](docs/ENGINEERING_RULES.md#official-account-and-oauth) |
 | The read routes | `docs/specs/read-routes.md` |
 | Capture intake or a client source | [Capture](docs/ENGINEERING_RULES.md#explicit-capture), `docs/CAPABILITY_MATRIX.md` |
-| Public resolution, availability or relations | [Resolution](docs/ENGINEERING_RULES.md#public-resolution-and-availability), [Relations](docs/ENGINEERING_RULES.md#relations) |
+| Availability or relations | [Availability](docs/ENGINEERING_RULES.md#availability), [Relations](docs/ENGINEERING_RULES.md#relations) |
 | Media bytes, deletion or provider writes | [Media](docs/ENGINEERING_RULES.md#media), [Writes](docs/ENGINEERING_RULES.md#provider-writes) |
 | Data Export or reprocessing | [Data Export](docs/ENGINEERING_RULES.md#data-export), `docs/THREAT_MODEL.md` |
 | Identity, schema, events or NATS | [Identity](docs/ENGINEERING_RULES.md#identity-and-deduplication), [Persistence and events](docs/ENGINEERING_RULES.md#persistence-and-events) |
@@ -194,7 +194,7 @@ compatibility, rollout, rollback, privacy, reprocessing or reindexing, and the a
 ## Completion criteria
 
 - The change belongs to the Threads context, and analysis and article extraction stay delegated.
-- Import and resolution changes have tests with synthetic or redacted fixtures.
+- Import and capture changes have tests with synthetic or redacted fixtures.
 - Contract, schema, telemetry and rollout changes are documented, with `README.md` or an ADR updated
   when provider capability or product semantics change.
 - The gate passes, and an authority or provenance change is not mixed with an unrelated refactor.

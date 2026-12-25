@@ -46,5 +46,5 @@ diagnostics go to standard error. The exit code is 0 for success, 2 for wrong us
   checks, unknown sections, owner scope and the `export_observation` ceiling. No result claims native Saved
   membership.
 - Absence never deletes. When a newer parser omits a category that an earlier run had, the report shows the
-  difference, and no capture, source, post or media record goes.
+  difference, and no capture, source or post goes.
 - A parser can add or refine records only from the retained bytes. An ambiguous match stays a conflict.

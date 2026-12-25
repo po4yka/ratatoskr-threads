@@ -2,14 +2,16 @@
 
 use ratatoskr_service_runtime::{BoxError, Handler, Incoming, Outcome};
 use ratatoskr_social_contracts::{
-    SocialContractError, SourceUnavailability, queued_report, unavailable_report,
+    SocialContractError, SourceUnavailability, handed_over_report, preserved_report, queued_report,
+    unavailable_report,
 };
 use sqlx::{PgConnection, PgTransaction};
 use uuid::Uuid;
 
 use crate::browser_capture_command::{BrowserCaptureCommand, Intake, RejectedCommand};
 use crate::capture_reporting::{ReportAggregate, ReportError, ReportTarget, append_report};
-use crate::publishing::source_identity;
+use crate::library;
+use crate::publishing::{Cause, PublishError, Waiting, publish, source_identity};
 
 /// A failure while accepting or refusing a browser-capture command.
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +22,15 @@ pub enum BrowserCaptureInboxError {
     /// The report did not satisfy its contract.
     #[error("the operation progress report could not be constructed")]
     Contract(#[from] SocialContractError),
+    /// The fact of the capture could not be queued.
+    #[error("the capture could not be published")]
+    Publication(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<PublishError> for BrowserCaptureInboxError {
+    fn from(error: PublishError) -> Self {
+        Self::Publication(Box::new(error))
+    }
 }
 
 impl From<ReportError> for BrowserCaptureInboxError {
@@ -31,8 +42,8 @@ impl From<ReportError> for BrowserCaptureInboxError {
     }
 }
 
-/// Handles the capture commands. The inbox row, the capture and the operation report commit in one
-/// transaction, so a redelivery creates neither a second capture nor a second report.
+/// Handles the capture commands. The inbox row, the capture, its fact and the operation reports
+/// commit in one transaction, so a redelivery repeats none of them.
 ///
 /// A Threads command that this build refuses (an unmappable permalink, widened provenance) still
 /// names an operation and an owner, and so does one that Platform issued before the owner removed
@@ -91,9 +102,12 @@ async fn removed_since(
     .await
 }
 
-/// Stores the capture of an accepted command with its original URL, provenance and capture time,
-/// and queues the operation report. Returns the capture, which is an earlier one when the owner
-/// already used the idempotency key.
+/// Stores the capture of an accepted command with its original URL, provenance, capture time and
+/// text, publishes what the archive now knows about the post, and answers the operation. Returns
+/// the capture, which is an earlier one when the owner already used the idempotency key.
+///
+/// With a known text, the fact carries the operation and Knowledge ends it. Without one there is
+/// nothing to analyse, so the operation ends here. Nobody asks the provider for anything.
 ///
 /// # Errors
 ///
@@ -102,30 +116,7 @@ pub async fn accept(
     connection: &mut PgConnection,
     command: &BrowserCaptureCommand,
 ) -> Result<Uuid, BrowserCaptureInboxError> {
-    let (method, client_source) = command.lane();
-    let capture_id = sqlx::query_scalar::<_, Uuid>(
-        "insert into threads_archive.captures \
-         (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
-          saved_authority, client_source, status, note, captured_at, operation_id, command_id, \
-          next_resolution_at) \
-         values ($1, $2, $3, $4, $5, $9, 'explicit_user_capture', $10, 'accepted', null, $6, $7, $8, \
-                 now()) \
-         on conflict (user_ref, idempotency_key) do update set capture_id = threads_archive.captures.capture_id \
-         returning capture_id",
-    )
-    .bind(Uuid::now_v7())
-    .bind(command.user_ref())
-    .bind(command.idempotency_key())
-    .bind(command.canonical_permalink())
-    .bind(command.original_permalink())
-    .bind(command.captured_at())
-    .bind(command.operation_id().0)
-    .bind(command.command_id())
-    .bind(method.wire_value())
-    .bind(client_source.wire_value())
-    .fetch_one(&mut *connection)
-    .await?;
-    crate::library::insert_captured(connection, capture_id).await?;
+    let (capture_id, post_id) = store(connection, command).await?;
     let target = ReportTarget {
         owner: command.user_ref(),
         operation_id: command.operation_id(),
@@ -133,7 +124,78 @@ pub async fn accept(
         aggregate: ReportAggregate::Capture(capture_id),
     };
     append_report(connection, &target, &queued_report(command.operation_id())?).await?;
+    let published = publish(
+        connection,
+        command.user_ref(),
+        post_id,
+        Cause::Capture(capture_id),
+        Some(Waiting {
+            operation_id: command.operation_id(),
+            command_id: command.command_id(),
+        }),
+    )
+    .await?;
+    let answer = if published.handed_over {
+        handed_over_report(command.operation_id(), published.source_id)?
+    } else {
+        preserved_report(command.operation_id(), published.source_id)?
+    };
+    append_report(connection, &target, &answer).await?;
     Ok(capture_id)
+}
+
+/// Stores the capture, unless the owner already used the idempotency key. The stored one wins, so
+/// that a repeat changes nothing. Returns the capture and the post.
+async fn store(
+    connection: &mut PgConnection,
+    command: &BrowserCaptureCommand,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
+    let known = "select capture_id, post_id from threads_archive.captures \
+                 where user_ref = $1 and idempotency_key = $2";
+    let stored: Option<(Uuid, Uuid)> = sqlx::query_as(known)
+        .bind(command.user_ref())
+        .bind(command.idempotency_key())
+        .fetch_optional(&mut *connection)
+        .await?;
+    if let Some(stored) = stored {
+        return Ok(stored);
+    }
+    let (method, client_source) = command.lane();
+    let post_id = library::ensure_post(
+        connection,
+        command.canonical_permalink(),
+        method.wire_value(),
+    )
+    .await?;
+    let inserted: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "insert into threads_archive.captures \
+         (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
+          acquisition_method, saved_authority, client_source, post_text, captured_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, 'explicit_user_capture', $8, $9, $10) \
+         on conflict (user_ref, idempotency_key) do nothing returning capture_id, post_id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(command.user_ref())
+    .bind(post_id)
+    .bind(command.idempotency_key())
+    .bind(command.canonical_permalink())
+    .bind(command.original_permalink())
+    .bind(method.wire_value())
+    .bind(client_source.wire_value())
+    .bind(command.text())
+    .bind(command.captured_at())
+    .fetch_optional(&mut *connection)
+    .await?;
+    if let Some((capture_id, post_id)) = inserted {
+        library::insert_captured(connection, capture_id).await?;
+        return Ok((capture_id, post_id));
+    }
+    // Another delivery stored the key in the meantime.
+    sqlx::query_as(known)
+        .bind(command.user_ref())
+        .bind(command.idempotency_key())
+        .fetch_one(connection)
+        .await
 }
 
 /// Queues the one terminal report of a refused command, so its operation is never left waiting.

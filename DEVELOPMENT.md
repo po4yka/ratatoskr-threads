@@ -7,26 +7,18 @@ Implementation plan items 1 through 9 are implemented. Item 8 provides owner-sco
 archive receipts, safe bounded ZIP inspection/extraction, deterministic `threads-export-v1`
 projection and relations, unknown-section retention, replay-safe reconciliation, and persisted
 owner-scoped completeness evidence. An export's absence never changes a capture or becomes a
-deletion/native-Saved assertion. Item 9 adds fail-closed media retention, owner deletion and
-Knowledge removal propagation, finite public re-resolution, and restartable parser reprocessing.
+deletion/native-Saved assertion. Item 9 adds owner deletion, Knowledge
+removal propagation, and restartable parser reprocessing.
 `README.md` (Project status) says which of these the service binary runs.
 
 ## Toolchain
 
-Rust/Tokio (pinned by `rust-toolchain.toml` at 1.100.1), SQLx/PostgreSQL, axum, Reqwest/Rustls,
-`zip` with only its `deflate` feature, tracing, Prometheus, NATS, and media policy. The
-tests use a local fake oEmbed server and recorded fixtures, and the containers of `compose.yaml`.
+Rust/Tokio (pinned by `rust-toolchain.toml` at 1.100.1), SQLx/PostgreSQL, axum,
+`zip` with only its `deflate` feature, tracing, Prometheus, and NATS. The
+tests use synthetic fixtures and the containers of `compose.yaml`.
 
 `RATATOSKR__BUS__URL` is required. Production supplies an nkey through
 `RATATOSKR__BUS__NKEY_SEED_PATH`; the local unauthenticated NATS test broker may omit it.
-
-With the bus configured the surface that completes its work must be configured too:
-`RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT` (an absolute directory for content-addressed raw
-evidence) is required, and the process refuses to start (exit 78) without it. This is a breaking change
-of XR-021: a bus-only configuration used to boot and now does not. The same change edited
-`schema.sql` in place (`captures.operation_id`, `command_id`, `resolution_attempts`,
-`operation_reported_at`); there is no migration, so recreate a development database from the current
-schema.
 
 The service also consumes the Edge-provisioned durable `ratatoskr_threads_deletion_acks`
 (Knowledge's acknowledgement of a removal fact, XR-021 CONTRACTS.md R5-11) and stays unready while
@@ -93,7 +85,7 @@ cargo run -p ratatoskr-threads-archive-service
 required to start; `<binary> check-config` validates configuration without binding (exit 78 when
 invalid).
 
-A deployment starts from `deploy/systemd/threads.conf.example`, a systemd `EnvironmentFile` that states the two listeners, the database, the bus URL and nkey seed path, and the public-resolution keys. `services/threads-archive/tests/boot.rs::the_shipped_example_loads` loads it through the configuration loader, so it cannot drift from the keys the service accepts.
+A deployment starts from `deploy/systemd/threads.conf.example`, a systemd `EnvironmentFile` that states the two listeners, the database, and the bus URL and nkey seed path. `services/threads-archive/tests/boot.rs::the_shipped_example_loads` loads it through the configuration loader, so it cannot drift from the keys the service accepts.
 
 Parser reprocessing is an explicit operator command:
 
@@ -112,9 +104,9 @@ migration tooling.
 
 1. Verify the capability exists for the connected account type and current granted scopes.
 2. Record acquisition method and saved authority explicitly.
-3. Resolve only public content through supported official mechanisms; preserve unavailable/private state.
+3. Ask the provider nothing for a capture.
 4. Store raw export/capture evidence before normalization and preserve unknown records.
-5. Test privacy, expiry, replay, importer limits, media policy, and no-cookie/no-hidden-API invariants.
+5. Test privacy, expiry, replay, importer limits, and no-cookie/no-hidden-API invariants.
 6. Treat `social.source.captured.v1` and `social.source.updated.v1` as facts that request downstream analysis; preserve only digest-scoped completion linkage locally.
 
 Default tests use synthetic exports and no personal account credentials.

@@ -165,7 +165,7 @@ async fn apply_resumes_after_committed_checkpoint_and_completed_replay_adds_noth
 }
 
 #[tokio::test]
-async fn parser_omission_never_deletes_existing_capture_source_or_media() {
+async fn parser_omission_never_deletes_existing_capture_or_source() {
     let test = TestDatabase::create().await.expect("a fresh test database");
     let owner = uuid::Uuid::now_v7();
     let export_run_id = synthetic_export(&test, owner)
@@ -185,10 +185,10 @@ async fn parser_omission_never_deletes_existing_capture_source_or_media() {
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, status, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at) \
          values ($1, $2, $3, 'omission-capture', 'https://www.threads.net/@safe/post/omission', \
           'https://threads.net/@safe/post/omission', 'data_export', 'export_observation', \
-          'browser_extension', 'resolved', now())",
+          'browser_extension', now())",
     )
     .bind(uuid::Uuid::now_v7())
     .bind(owner)
@@ -196,21 +196,10 @@ async fn parser_omission_never_deletes_existing_capture_source_or_media() {
     .execute(test.database.pool())
     .await
     .expect("existing capture projection stores");
-    sqlx::query(
-        "insert into threads_archive.media \
-         (media_id, post_id, media_kind, media_state, retention_class, observed_at) \
-         values ($1, $2, 'image', 'metadata_only', 'metadata_only', now())",
-    )
-    .bind(uuid::Uuid::now_v7())
-    .bind(post_id)
-    .execute(test.database.pool())
-    .await
-    .expect("existing media projection stores");
-    let before: (i64, i64, i64) = sqlx::query_as(
+    let before: (i64, i64) = sqlx::query_as(
         "select \
            (select count(*) from threads_archive.posts), \
-           (select count(*) from threads_archive.captures), \
-           (select count(*) from threads_archive.media)",
+           (select count(*) from threads_archive.captures)",
     )
     .fetch_one(test.database.pool())
     .await
@@ -232,11 +221,10 @@ async fn parser_omission_never_deletes_existing_capture_source_or_media() {
         )
         .await
         .expect("omission is a reportable completed outcome");
-    let after: (i64, i64, i64) = sqlx::query_as(
+    let after: (i64, i64) = sqlx::query_as(
         "select \
            (select count(*) from threads_archive.posts), \
-           (select count(*) from threads_archive.captures), \
-           (select count(*) from threads_archive.media)",
+           (select count(*) from threads_archive.captures)",
     )
     .fetch_one(test.database.pool())
     .await

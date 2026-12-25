@@ -20,7 +20,7 @@ the service does not start the scheduler.
 
 ## Authority
 
-- When a post already exists from public resolution, a capture or an export, the official observation replaces
+- When a post already exists from a capture or an export, the official observation replaces
   its projection, with `official_api` acquisition and `authoritative_platform_state` authority, in one
   transaction. One post stays, with the same provider identity.
 - Linked explicit captures stay attached.

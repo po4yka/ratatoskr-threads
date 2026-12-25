@@ -1,17 +1,29 @@
-//! Content-addressed, immutable raw-evidence directory for public observations.
+//! The content-addressed directory of raw evidence: provider answers and export archives.
 
-use super::{PublicResolutionError, raw_object_delete};
-use crate::PersistenceError;
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
+/// Why raw evidence was not stored, read or deleted.
+#[derive(Debug, thiserror::Error)]
+pub enum RawObjectError {
+    /// The directory could not be read or written.
+    #[error("raw evidence storage failed")]
+    Storage(#[source] std::io::Error),
+    /// An object disagreed with the digest in its name.
+    #[error("stored raw evidence disagrees with its content digest")]
+    DigestMismatch,
+    /// The object is larger than its limit.
+    #[error("raw evidence exceeds its size limit")]
+    TooLarge,
+}
+
 /// A bounded service-owned SHA-256 raw-evidence directory with immutable reused bodies.
 #[derive(Debug, Clone)]
 pub struct RawObjectStore {
-    pub(super) root: PathBuf,
+    root: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -30,20 +42,16 @@ impl RawObjectStore {
     }
 
     /// Stores one raw response before normalization, rejecting write or digest conflicts.
-    pub(crate) async fn store(&self, bytes: &[u8]) -> Result<StoredRaw, PublicResolutionError> {
+    pub(crate) async fn store(&self, bytes: &[u8]) -> Result<StoredRaw, RawObjectError> {
         let content_hash = Sha256::digest(bytes).to_vec();
-        let digest = raw_object_delete::hex(&content_hash);
+        let digest = hex(&content_hash);
         let path = self.root.join("sha256").join(&digest);
-        let byte_size = i64::try_from(bytes.len()).map_err(|_| {
-            PublicResolutionError::Persistence(PersistenceError::Query(sqlx::Error::Configuration(
-                "raw response size exceeds bigint".into(),
-            )))
-        })?;
+        let byte_size = i64::try_from(bytes.len()).map_err(|_| RawObjectError::TooLarge)?;
         if fs::try_exists(&path)
             .await
-            .map_err(PublicResolutionError::RawStorage)?
+            .map_err(RawObjectError::Storage)?
         {
-            raw_object_delete::verify_raw_object(&path, &content_hash).await?;
+            verify_raw_object(&path, &content_hash).await?;
         } else {
             self.create_once(&path, bytes, &content_hash).await?;
         }
@@ -61,7 +69,7 @@ impl RawObjectStore {
         reader: &mut R,
         max_bytes: u64,
         media_type: &'static str,
-    ) -> Result<StoredRaw, PublicResolutionError>
+    ) -> Result<StoredRaw, RawObjectError>
     where
         R: AsyncRead + Unpin,
     {
@@ -74,16 +82,13 @@ impl RawObjectStore {
                     drop(output);
                     fs::remove_file(&temporary)
                         .await
-                        .map_err(PublicResolutionError::RawStorage)?;
+                        .map_err(RawObjectError::Storage)?;
                     return Err(error);
                 }
             };
-        output
-            .sync_all()
-            .await
-            .map_err(PublicResolutionError::RawStorage)?;
+        output.sync_all().await.map_err(RawObjectError::Storage)?;
         drop(output);
-        let digest = raw_object_delete::hex(&content_hash);
+        let digest = hex(&content_hash);
         let path = self.root.join("sha256").join(&digest);
         self.promote_temporary(&temporary, &path, &content_hash)
             .await?;
@@ -101,19 +106,17 @@ impl RawObjectStore {
         &self,
         blob_ref: &str,
         content_hash: &[u8],
-    ) -> Result<Vec<u8>, PublicResolutionError> {
-        let digest = raw_object_delete::hex(content_hash);
+    ) -> Result<Vec<u8>, RawObjectError> {
+        let digest = hex(content_hash);
         if blob_ref != format!("threads-archive/raw/sha256/{digest}") {
-            return Err(PublicResolutionError::RawDigestMismatch);
+            return Err(RawObjectError::DigestMismatch);
         }
         let path = self.root.join("sha256").join(digest);
-        let bytes = fs::read(&path)
-            .await
-            .map_err(PublicResolutionError::RawStorage)?;
+        let bytes = fs::read(&path).await.map_err(RawObjectError::Storage)?;
         if Sha256::digest(&bytes).as_slice() == content_hash {
             Ok(bytes)
         } else {
-            Err(PublicResolutionError::RawDigestMismatch)
+            Err(RawObjectError::DigestMismatch)
         }
     }
 
@@ -121,22 +124,17 @@ impl RawObjectStore {
         self.root.join("tmp").join(Uuid::now_v7().to_string())
     }
 
-    async fn create_temporary(
-        &self,
-        path: &Path,
-    ) -> Result<tokio::fs::File, PublicResolutionError> {
-        let parent = path
-            .parent()
-            .ok_or(PublicResolutionError::RawDigestMismatch)?;
+    async fn create_temporary(&self, path: &Path) -> Result<tokio::fs::File, RawObjectError> {
+        let parent = path.parent().ok_or(RawObjectError::DigestMismatch)?;
         fs::create_dir_all(parent)
             .await
-            .map_err(PublicResolutionError::RawStorage)?;
+            .map_err(RawObjectError::Storage)?;
         OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(path)
             .await
-            .map_err(PublicResolutionError::RawStorage)
+            .map_err(RawObjectError::Storage)
     }
 
     async fn promote_temporary(
@@ -144,24 +142,22 @@ impl RawObjectStore {
         temporary: &Path,
         path: &Path,
         content_hash: &[u8],
-    ) -> Result<(), PublicResolutionError> {
-        let parent = path
-            .parent()
-            .ok_or(PublicResolutionError::RawDigestMismatch)?;
+    ) -> Result<(), RawObjectError> {
+        let parent = path.parent().ok_or(RawObjectError::DigestMismatch)?;
         fs::create_dir_all(parent)
             .await
-            .map_err(PublicResolutionError::RawStorage)?;
+            .map_err(RawObjectError::Storage)?;
         match fs::hard_link(temporary, path).await {
             Ok(()) => fs::remove_file(temporary)
                 .await
-                .map_err(PublicResolutionError::RawStorage),
+                .map_err(RawObjectError::Storage),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 fs::remove_file(temporary)
                     .await
-                    .map_err(PublicResolutionError::RawStorage)?;
-                raw_object_delete::verify_raw_object(path, content_hash).await
+                    .map_err(RawObjectError::Storage)?;
+                verify_raw_object(path, content_hash).await
             }
-            Err(error) => Err(PublicResolutionError::RawStorage(error)),
+            Err(error) => Err(RawObjectError::Storage(error)),
         }
     }
 
@@ -170,13 +166,11 @@ impl RawObjectStore {
         path: &Path,
         bytes: &[u8],
         content_hash: &[u8],
-    ) -> Result<(), PublicResolutionError> {
-        let parent = path
-            .parent()
-            .ok_or(PublicResolutionError::RawDigestMismatch)?;
+    ) -> Result<(), RawObjectError> {
+        let parent = path.parent().ok_or(RawObjectError::DigestMismatch)?;
         fs::create_dir_all(parent)
             .await
-            .map_err(PublicResolutionError::RawStorage)?;
+            .map_err(RawObjectError::Storage)?;
         match OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -186,16 +180,46 @@ impl RawObjectStore {
             Ok(mut file) => {
                 file.write_all(bytes)
                     .await
-                    .map_err(PublicResolutionError::RawStorage)?;
-                file.sync_all()
-                    .await
-                    .map_err(PublicResolutionError::RawStorage)
+                    .map_err(RawObjectError::Storage)?;
+                file.sync_all().await.map_err(RawObjectError::Storage)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                raw_object_delete::verify_raw_object(path, content_hash).await
+                verify_raw_object(path, content_hash).await
             }
-            Err(error) => Err(PublicResolutionError::RawStorage(error)),
+            Err(error) => Err(RawObjectError::Storage(error)),
         }
+    }
+
+    /// Deletes one service-owned object only when its reference and current bytes match.
+    pub(crate) async fn delete_if_matches(
+        &self,
+        blob_ref: &str,
+        content_hash: &[u8],
+    ) -> Result<(), RawObjectError> {
+        let digest = hex(content_hash);
+        if blob_ref != format!("threads-archive/raw/sha256/{digest}") {
+            return Err(RawObjectError::DigestMismatch);
+        }
+        let path = self.root.join("sha256").join(digest);
+        if !fs::try_exists(&path)
+            .await
+            .map_err(RawObjectError::Storage)?
+        {
+            return Ok(());
+        }
+        verify_raw_object(&path, content_hash).await?;
+        fs::remove_file(&path)
+            .await
+            .map_err(RawObjectError::Storage)?;
+        if fs::try_exists(&path)
+            .await
+            .map_err(RawObjectError::Storage)?
+        {
+            return Err(RawObjectError::Storage(std::io::Error::other(
+                "deleted raw object remains present",
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -203,7 +227,7 @@ async fn copy_and_hash<R>(
     reader: &mut R,
     output: &mut tokio::fs::File,
     max_bytes: u64,
-) -> Result<(Vec<u8>, i64), PublicResolutionError>
+) -> Result<(Vec<u8>, i64), RawObjectError>
 where
     R: AsyncRead + Unpin,
 {
@@ -214,38 +238,40 @@ where
         let read = reader
             .read(&mut buffer)
             .await
-            .map_err(PublicResolutionError::RawStorage)?;
+            .map_err(RawObjectError::Storage)?;
         if read == 0 {
             break;
         }
-        byte_size = byte_size.checked_add(read as u64).ok_or_else(|| {
-            PublicResolutionError::Persistence(PersistenceError::Query(sqlx::Error::Configuration(
-                "raw response size exceeds bigint".into(),
-            )))
-        })?;
+        byte_size = byte_size
+            .checked_add(read as u64)
+            .ok_or(RawObjectError::TooLarge)?;
         if byte_size > max_bytes || byte_size > i64::MAX as u64 {
-            return Err(PublicResolutionError::Persistence(PersistenceError::Query(
-                sqlx::Error::Configuration("raw response exceeds configured limit".into()),
-            )));
+            return Err(RawObjectError::TooLarge);
         }
-        hasher.update(buffer.get(..read).ok_or_else(|| {
-            PublicResolutionError::Persistence(PersistenceError::Query(sqlx::Error::Configuration(
-                "stream read exceeds buffer".into(),
-            )))
-        })?);
+        hasher.update(buffer.get(..read).ok_or(RawObjectError::TooLarge)?);
         output
-            .write_all(buffer.get(..read).ok_or_else(|| {
-                PublicResolutionError::Persistence(PersistenceError::Query(
-                    sqlx::Error::Configuration("stream read exceeds buffer".into()),
-                ))
-            })?)
+            .write_all(buffer.get(..read).ok_or(RawObjectError::TooLarge)?)
             .await
-            .map_err(PublicResolutionError::RawStorage)?;
+            .map_err(RawObjectError::Storage)?;
     }
-    let byte_size = i64::try_from(byte_size).map_err(|_| {
-        PublicResolutionError::Persistence(PersistenceError::Query(sqlx::Error::Configuration(
-            "raw response size exceeds bigint".into(),
-        )))
-    })?;
+    let byte_size = i64::try_from(byte_size).map_err(|_| RawObjectError::TooLarge)?;
     Ok((hasher.finalize().to_vec(), byte_size))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
+}
+
+async fn verify_raw_object(path: &Path, expected_hash: &[u8]) -> Result<(), RawObjectError> {
+    let existing = fs::read(path).await.map_err(RawObjectError::Storage)?;
+    if Sha256::digest(existing).as_slice() == expected_hash {
+        Ok(())
+    } else {
+        Err(RawObjectError::DigestMismatch)
+    }
 }

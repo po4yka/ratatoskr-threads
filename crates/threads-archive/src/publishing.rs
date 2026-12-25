@@ -5,7 +5,7 @@ use ratatoskr_error_contracts::{ErrorCode, WarningEnvelope};
 use ratatoskr_event_envelope::{EventEnvelope, EventPayload};
 use ratatoskr_identifiers::{
     BlobOwner, BlobRef, ContentDigest, DigestAlgorithm, DigestHex, EntityLocalId, Extensions,
-    MediaType, SafeMessage, SocialSourceId, TenantRef, WireTimestamp,
+    MediaType, OperationId, SafeMessage, SocialSourceId, TenantRef, WireTimestamp,
 };
 use ratatoskr_social_contracts::{
     AcquisitionMethod, CaptureCompleteness, Platform, PostPermalink, PostText, RemovalReason,
@@ -16,7 +16,8 @@ use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{library, outbox};
+use crate::library::{self, OwnerEvidence};
+use crate::outbox;
 
 const PLATFORM: &str = "threads";
 const PRODUCER: &str = "ratatoskr-threads";
@@ -24,27 +25,42 @@ const IDENTITY_NAMESPACE: Uuid = Uuid::from_bytes([
     0x72, 0x61, 0x74, 0x61, 0x73, 0x6b, 0x72, 0x54, 0x68, 0x72, 0x65, 0x61, 0x64, 0x73, 0x53, 0x72,
 ]);
 
-#[derive(Debug, Clone)]
-struct SourceOrigin {
-    owner: Uuid,
-    post_id: Uuid,
-    captured_at: DateTime<Utc>,
-    capture_id: Option<Uuid>,
-    capture_acquisition: Option<String>,
-    operation_id: Uuid,
+/// What caused a publication. The fact names it as its correlation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Cause {
+    /// A capture of the owner.
+    Capture(Uuid),
+    /// A provider observation, or a deletion after which the post stays.
+    Post,
+}
+
+/// The Platform operation that waits for an answer, and the command that started it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Waiting {
+    pub(crate) operation_id: OperationId,
+    pub(crate) command_id: Uuid,
+}
+
+/// What a publication left behind.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Published {
+    pub(crate) source_id: SocialSourceId,
+    /// Whether a fact carries the waiting operation, so that Knowledge ends it. Without a text
+    /// there is nothing to analyse, and this service has to end the operation itself.
+    pub(crate) handed_over: bool,
 }
 
 /// A fact could not be constructed from the persisted Threads evidence.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PublishError {
-    /// The capture is not yet resolved to a normalized post and raw evidence.
-    #[error("capture {0} has no publishable normalized record")]
+    /// The owner holds nothing of the post.
+    #[error("post {0} has no publishable record")]
     NothingToPublish(Uuid),
     /// A stored field did not meet its published contract grammar.
-    #[error("contract validation failed for capture {capture_id}: {reason}")]
+    #[error("contract validation failed for {subject}: {reason}")]
     ContractViolation {
-        /// The capture whose persisted data is invalid.
-        capture_id: Uuid,
+        /// The post or the deletion whose persisted data is invalid.
+        subject: Uuid,
         /// Safe structural reason; it never includes post bodies.
         reason: String,
     },
@@ -56,88 +72,102 @@ pub(crate) enum PublishError {
     Serialization(#[from] serde_json::Error),
 }
 
-/// Appends the first fact for a source, or an update only when its persisted
-/// normalized revision changed. The caller owns the surrounding state transaction.
-pub(crate) async fn append_fact(
-    connection: &mut PgConnection,
-    capture_id: Uuid,
-) -> Result<(), PublishError> {
-    let origin = load_capture_origin(connection, capture_id).await?;
-    append_origin_fact(connection, origin).await
-}
-
-/// Appends the first fact or changed fact for one official account observation.
-pub(crate) async fn append_official_fact(
-    connection: &mut PgConnection,
-    account_id: Uuid,
-    post_id: Uuid,
-) -> Result<(), PublishError> {
-    let owner: Uuid =
-        sqlx::query_scalar("select user_ref from threads_archive.accounts where account_id = $1")
-            .bind(account_id)
-            .fetch_optional(&mut *connection)
-            .await?
-            .ok_or(PublishError::NothingToPublish(post_id))?;
-    let captured_at: DateTime<Utc> =
-        sqlx::query_scalar("select updated_at from threads_archive.posts where post_id = $1")
-            .bind(post_id)
-            .fetch_optional(&mut *connection)
-            .await?
-            .ok_or(PublishError::NothingToPublish(post_id))?;
-    append_origin_fact(
-        connection,
-        SourceOrigin {
-            owner,
-            post_id,
-            captured_at,
-            capture_id: None,
-            capture_acquisition: None,
-            operation_id: post_id,
-        },
-    )
-    .await
-}
-
-/// Appends a source fact observed in an owner-authorized Data Export.
-pub(crate) async fn append_export_fact(
+/// Publishes what the evidence of `owner` says about a post now.
+///
+/// Without a waiting operation, a fact that would repeat the last one is not queued. With one and
+/// with a text, the fact always goes, because it carries the operation to Knowledge. The caller
+/// owns the surrounding transaction.
+pub(crate) async fn publish(
     connection: &mut PgConnection,
     owner: Uuid,
     post_id: Uuid,
-) -> Result<(), PublishError> {
-    let captured_at: DateTime<Utc> =
-        sqlx::query_scalar("select updated_at from threads_archive.posts where post_id = $1")
-            .bind(post_id)
-            .fetch_optional(&mut *connection)
-            .await?
-            .ok_or(PublishError::NothingToPublish(post_id))?;
-    append_origin_fact(
-        connection,
-        SourceOrigin {
-            owner,
-            post_id,
-            captured_at,
-            capture_id: None,
-            capture_acquisition: None,
-            operation_id: post_id,
-        },
+    cause: Cause,
+    waiting: Option<Waiting>,
+) -> Result<Published, PublishError> {
+    let snapshot = build_snapshot(connection, owner, post_id, cause).await?;
+    let source_id = snapshot.social_source_id;
+    let source_key = source_uuid(&source_id, post_id)?;
+    let waiting = waiting.filter(|_| snapshot.text.is_some());
+    let published = Published {
+        source_id,
+        handed_over: waiting.is_some(),
+    };
+    let snapshot_value = serde_json::to_value(&snapshot)?;
+    let previous: Option<serde_json::Value> = sqlx::query_scalar(
+        "select snapshot from threads_archive.social_source_revisions \
+         where social_source_id = $1 order by observed_at desc limit 1",
     )
-    .await
+    .bind(source_key)
+    .fetch_optional(&mut *connection)
+    .await?;
+    if waiting.is_none()
+        && previous.clone().map(statement) == Some(statement(snapshot_value.clone()))
+    {
+        return Ok(published);
+    }
+
+    let digest = snapshot.content_digest.hex.to_string();
+    let operation_id = waiting.map(|waiting| waiting.operation_id);
+    let envelope = if previous.is_some() {
+        fact_envelope(
+            &SocialSourceUpdated {
+                source: snapshot,
+                operation_id,
+                extensions: Extensions::default(),
+            },
+            owner,
+            source_key,
+            post_id,
+            cause,
+            waiting,
+        )?
+    } else {
+        fact_envelope(
+            &SocialSourceCaptured {
+                source: snapshot,
+                operation_id,
+                extensions: Extensions::default(),
+            },
+            owner,
+            source_key,
+            post_id,
+            cause,
+            waiting,
+        )?
+    };
+    // An earlier content can come back. Its revision then becomes the newest one again.
+    sqlx::query(
+        "insert into threads_archive.social_source_revisions \
+         (source_revision_id, social_source_id, content_digest, snapshot, observed_at) \
+         values ($1, $2, $3, $4, clock_timestamp()) \
+         on conflict (social_source_id, content_digest) do update \
+         set snapshot = excluded.snapshot, observed_at = excluded.observed_at",
+    )
+    .bind(Uuid::now_v7())
+    .bind(source_key)
+    .bind(digest)
+    .bind(snapshot_value)
+    .execute(&mut *connection)
+    .await?;
+    outbox::enqueue(connection, &envelope).await?;
+    Ok(published)
 }
 
-/// The stored library identity of `post_id` for `owner`, once a fact for it was appended.
-pub(crate) async fn social_source_id_for(
-    connection: &mut PgConnection,
-    owner: Uuid,
-    post_id: Uuid,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select social_source_id from threads_archive.social_sources \
-         where user_ref = $1 and post_id = $2",
-    )
-    .bind(owner)
-    .bind(post_id)
-    .fetch_optional(connection)
-    .await
+/// What a snapshot says about the post, without the members that change when the same thing is
+/// observed again.
+fn statement(mut snapshot: serde_json::Value) -> serde_json::Value {
+    if let Some(members) = snapshot.as_object_mut() {
+        members.remove("captured_at");
+        members.remove("raw_blob");
+    }
+    snapshot
+}
+
+fn source_uuid(source_id: &SocialSourceId, subject: Uuid) -> Result<Uuid, PublishError> {
+    source_id
+        .to_string()
+        .parse()
+        .map_err(|error| violation(subject, error))
 }
 
 /// Appends one content-free local-library removal fact inside the caller's transaction.
@@ -177,241 +207,201 @@ pub(crate) async fn append_removal(
     Ok(())
 }
 
-async fn append_origin_fact(
-    connection: &mut PgConnection,
-    origin: SourceOrigin,
-) -> Result<(), PublishError> {
-    let snapshot = build_snapshot(connection, origin.clone()).await?;
-    let source_id = snapshot.social_source_id.to_string();
-    let digest = snapshot.content_digest.clone();
-    let snapshot_value = serde_json::to_value(&snapshot)?;
-    let previous_digest: Option<String> = sqlx::query_scalar(
-        "select content_digest from threads_archive.social_source_revisions \
-         where social_source_id = $1 order by observed_at desc limit 1",
-    )
-    .bind(
-        source_id
-            .parse::<Uuid>()
-            .map_err(|error| violation(origin.operation_id, error))?,
-    )
-    .fetch_optional(&mut *connection)
-    .await?;
-    if previous_digest.as_deref() == Some(&digest.hex.to_string()) {
-        return Ok(());
-    }
-
-    let event_id = Uuid::now_v7();
-    let owner = snapshot.owner.user_id().0.to_string();
-    let envelope = if previous_digest.is_some() {
-        fact_envelope(
-            event_id,
-            &SocialSourceUpdated {
-                source: snapshot,
-                // This service ends the operation of a capture itself, see `capture_resolution`.
-                operation_id: None,
-                extensions: Extensions::default(),
-            },
-            &source_id,
-            &owner,
-            &origin,
-        )?
-    } else {
-        fact_envelope(
-            event_id,
-            &SocialSourceCaptured {
-                source: snapshot,
-                // This service ends the operation of a capture itself, see `capture_resolution`.
-                operation_id: None,
-                extensions: Extensions::default(),
-            },
-            &source_id,
-            &owner,
-            &origin,
-        )?
-    };
-    sqlx::query(
-        "insert into threads_archive.social_source_revisions \
-         (source_revision_id, social_source_id, content_digest, snapshot, observed_at) \
-         values ($1, $2, $3, $4, now())",
-    )
-    .bind(Uuid::now_v7())
-    .bind(
-        source_id
-            .parse::<Uuid>()
-            .map_err(|error| violation(origin.operation_id, error))?,
-    )
-    .bind(digest.hex.to_string())
-    .bind(snapshot_value)
-    .execute(&mut *connection)
-    .await?;
-    outbox::enqueue(connection, &envelope).await?;
-    Ok(())
-}
-
 fn fact_envelope<P>(
-    event_id: Uuid,
     payload: &P,
-    source_id: &str,
-    owner: &str,
-    origin: &SourceOrigin,
+    owner: Uuid,
+    source_id: Uuid,
+    post_id: Uuid,
+    cause: Cause,
+    waiting: Option<Waiting>,
 ) -> Result<EventEnvelope, PublishError>
 where
     P: EventPayload + serde::Serialize + Sync,
 {
-    let template = serde_json::json!({
-        "event_id": event_id.to_string(),
+    let mut template = serde_json::json!({
+        "event_id": Uuid::now_v7().to_string(),
         "event_type": P::EVENT_TYPE,
         "occurred_at": WireTimestamp::now().to_wire(),
         "producer": PRODUCER,
         "aggregate_id": format!("social_source:{source_id}"),
-        "correlation_id": if origin.capture_id.is_some() {
-            format!("capture:{}", origin.operation_id)
-        } else {
-            format!("post:{}", origin.operation_id)
+        "correlation_id": match cause {
+            Cause::Capture(capture_id) => format!("capture:{capture_id}"),
+            Cause::Post => format!("post:{post_id}"),
         },
         "tenant_id": format!("user:{owner}"),
         "schema_version": 1,
         "payload": {}
     });
+    if let (Some(waiting), Some(members)) = (waiting, template.as_object_mut()) {
+        members.insert(
+            "causation_id".to_owned(),
+            format!("command:{}", waiting.command_id).into(),
+        );
+    }
     let mut envelope = EventEnvelope::from_json(serde_json::to_vec(&template)?.as_slice())
-        .map_err(|error| violation(origin.operation_id, error))?;
+        .map_err(|error| violation(post_id, error))?;
     envelope
         .set_payload(payload)
-        .map_err(|error| violation(origin.operation_id, error))?;
+        .map_err(|error| violation(post_id, error))?;
     Ok(envelope)
+}
+
+/// The evidence that a snapshot shows, with what it proves.
+struct Shown {
+    text: Option<String>,
+    acquisition: AcquisitionMethod,
+    saved_authority: SavedAuthority,
+    /// Knowledge orders the texts of a source by this time.
+    observed_at: DateTime<Utc>,
+    /// The kind of the raw object behind the evidence. A capture has none.
+    raw_kind: Option<&'static str>,
+    availability: UpstreamAvailability,
+}
+
+/// Chooses the evidence. A text of the official API wins, then one of a data export, because the
+/// provider gave both. Then comes the newest text that a browser of the owner showed.
+fn choose(
+    post: &StoredPost,
+    evidence: Option<&OwnerEvidence>,
+    post_id: Uuid,
+) -> Result<Shown, PublishError> {
+    let shown_at = evidence.and_then(|evidence| evidence.shown_at);
+    // The clock of a device can run ahead. A text of the provider must still be the newer one.
+    let not_before_shown = |at: DateTime<Utc>| shown_at.map_or(at, |shown| shown.max(at));
+    let official = post.official.then(|| Shown {
+        text: post.official_text.clone(),
+        acquisition: AcquisitionMethod::OfficialApi,
+        saved_authority: SavedAuthority::AuthoritativePlatformState,
+        observed_at: not_before_shown(post.updated_at),
+        raw_kind: Some("api_response"),
+        availability: UpstreamAvailability::Available,
+    });
+    let exported = evidence.and_then(|evidence| {
+        Some(Shown {
+            text: evidence.export_text.clone(),
+            acquisition: AcquisitionMethod::DataExport,
+            saved_authority: SavedAuthority::ExportObservation,
+            observed_at: not_before_shown(evidence.exported_at?),
+            raw_kind: Some("export_archive"),
+            availability: UpstreamAvailability::Available,
+        })
+    });
+    let captured = |text, method: &str, at| {
+        Ok::<_, PublishError>(Shown {
+            // The browser showed the post. A link alone proves nothing about it.
+            availability: if Option::is_some(&text) {
+                UpstreamAvailability::Available
+            } else {
+                UpstreamAvailability::Unavailable
+            },
+            text,
+            acquisition: capture_acquisition(method, post_id)?,
+            saved_authority: SavedAuthority::ExplicitUserCapture,
+            observed_at: at,
+            raw_kind: None,
+        })
+    };
+    let shown = evidence
+        .and_then(|evidence| Some((evidence.shown_text.clone()?, evidence.shown_at?)))
+        .map(|(text, at)| captured(Some(text), "browser_extension", at))
+        .transpose()?;
+    let saved = evidence
+        .and_then(|evidence| Some((evidence.saved_method.as_deref()?, evidence.saved_at?)))
+        .map(|(method, at)| captured(None, method, at))
+        .transpose()?;
+
+    let mut candidates = [official, exported, shown, saved]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let best = candidates
+        .iter()
+        .position(|candidate| candidate.text.is_some())
+        .or_else(|| {
+            // Without a text, the newest intent of the owner says most, unless the API answered.
+            candidates
+                .iter()
+                .position(|candidate| candidate.acquisition == AcquisitionMethod::OfficialApi)
+        })
+        .or_else(|| candidates.len().checked_sub(1))
+        .ok_or(PublishError::NothingToPublish(post_id))?;
+    Ok(candidates.swap_remove(best))
 }
 
 async fn build_snapshot(
     connection: &mut PgConnection,
-    origin: SourceOrigin,
+    owner: Uuid,
+    post_id: Uuid,
+    cause: Cause,
 ) -> Result<SocialSourceSnapshot, PublishError> {
-    let StoredPost {
-        acquisition_method: acquisition,
-        saved_authority: stored_authority,
-        provider_post_id,
-        permalink,
-        official_text,
-        official,
-        published_at,
-        upstream_status,
-    } = load_post(
-        connection,
-        origin.owner,
-        origin.post_id,
-        origin.operation_id,
-    )
-    .await?;
-    let evidence = library::owner_evidence(connection, origin.owner, &provider_post_id).await?;
+    let invalid = |error: &dyn std::fmt::Display| violation(post_id, error);
+    let post = load_post(connection, owner, post_id).await?;
+    let evidence = library::owner_evidence(connection, owner, &post.provider_post_id).await?;
+    let shown = choose(&post, evidence.as_ref(), post_id)?;
     let social_source_id = ensure_source(
         connection,
-        origin.owner,
-        origin.post_id,
-        origin.capture_id,
+        owner,
+        post_id,
+        match cause {
+            Cause::Capture(capture_id) => Some(capture_id),
+            Cause::Post => None,
+        },
         evidence.as_ref().map_or_else(
-            || source_identity(origin.owner, &permalink),
+            || source_identity(owner, &post.permalink),
             |evidence| evidence.source_id,
         ),
     )
     .await?;
-    let (snapshot_acquisition, snapshot_authority) = match &origin.capture_acquisition {
-        Some(capture_acquisition) => (capture_acquisition.as_str(), "explicit_user_capture"),
-        None => (acquisition.as_str(), stored_authority.as_str()),
+    let relations = if post.official {
+        load_relations(connection, post_id).await?
+    } else {
+        evidence
+            .iter()
+            .flat_map(|evidence| &evidence.relations.0)
+            .map(|relation| {
+                social_relation(&relation.relation_kind, &relation.target_post_id, post_id)
+            })
+            .collect::<Result<_, _>>()?
     };
-    let (hash, length, media_type) = load_raw(
-        connection,
-        origin.owner,
-        origin.post_id,
-        origin.operation_id,
-    )
-    .await?;
-    let (text, relations) =
-        text_and_relations(connection, &origin, official_text, official, evidence).await?;
-    let raw_digest = digest_from_bytes(&hash, origin.operation_id)?;
-    let content_digest = content_digest(
-        text.as_ref(),
-        &relations,
-        &upstream_status,
-        snapshot_acquisition,
-        snapshot_authority,
-        origin.operation_id,
-    )?;
-    let text = text
+    let content_digest = content_digest(shown.text.as_deref(), &relations, post_id)?;
+    let text = shown
+        .text
         .as_deref()
-        .filter(|value| !value.is_empty())
-        .map(|value| PostText::parse(value).map_err(|error| violation(origin.operation_id, error)))
+        .map(|value| PostText::parse(value).map_err(|error| invalid(&error)))
         .transpose()?;
-    let (completeness, warnings) = completeness(text.as_ref(), origin.operation_id)?;
+    let (completeness, warnings) = completeness(text.as_ref(), post_id)?;
+    let raw_blob = match shown.raw_kind {
+        Some(kind) => load_raw(connection, owner, post_id, kind).await?,
+        None => None,
+    };
     Ok(SocialSourceSnapshot {
         social_source_id: SocialSourceId::parse(&social_source_id.to_string())
-            .map_err(|error| violation(origin.operation_id, error))?,
-        platform: Platform::parse(PLATFORM)
-            .map_err(|error| violation(origin.operation_id, error))?,
-        external_post_id: EntityLocalId::parse(&provider_post_id)
-            .map_err(|error| violation(origin.operation_id, error))?,
-        permalink: Some(
-            PostPermalink::parse(&permalink)
-                .map_err(|error| violation(origin.operation_id, error))?,
-        ),
-        owner: TenantRef::parse(&format!("user:{}", origin.owner))
-            .map_err(|error| violation(origin.operation_id, error))?,
+            .map_err(|error| invalid(&error))?,
+        platform: Platform::parse(PLATFORM).map_err(|error| invalid(&error))?,
+        external_post_id: EntityLocalId::parse(&post.provider_post_id)
+            .map_err(|error| invalid(&error))?,
+        permalink: Some(PostPermalink::parse(&post.permalink).map_err(|error| invalid(&error))?),
+        owner: TenantRef::parse(&format!("user:{owner}")).map_err(|error| invalid(&error))?,
         author: None,
-        published_at: published_at
-            .map(|value| timestamp(value, origin.operation_id))
+        published_at: post
+            .published_at
+            .map(|value| timestamp(value, post_id))
             .transpose()?,
-        captured_at: timestamp(origin.captured_at, origin.operation_id)?,
+        captured_at: timestamp(shown.observed_at, post_id)?,
         text,
         media: Vec::new(),
         relations,
         folders: Vec::new(),
         content_digest,
-        raw_blob: Some(BlobRef {
-            owner_service: BlobOwner::parse(PRODUCER)
-                .map_err(|error| violation(origin.operation_id, error))?,
-            digest: raw_digest,
-            media_type: MediaType::parse(&media_type)
-                .map_err(|error| violation(origin.operation_id, error))?,
-            length_bytes: u64::try_from(length)
-                .map_err(|error| violation(origin.operation_id, error))?,
-        }),
-        acquisition: acquisition_method(snapshot_acquisition, origin.operation_id)?,
-        saved_authority: saved_authority(snapshot_authority, origin.operation_id)?,
+        raw_blob,
+        acquisition: shown.acquisition,
+        saved_authority: shown.saved_authority,
         completeness,
-        upstream_availability: availability(&upstream_status, origin.operation_id)?,
+        upstream_availability: shown.availability,
         checkpoint: None,
         warnings,
         extensions: Extensions::default(),
     })
-}
-
-/// The text and the relations that the owner of the fact may see.
-///
-/// The posts table is shared between owners. Only an official observation of the owner's own
-/// account is theirs there; everything else comes from the evidence of the owner.
-async fn text_and_relations(
-    connection: &mut PgConnection,
-    origin: &SourceOrigin,
-    official_text: Option<String>,
-    official: bool,
-    evidence: Option<library::OwnerEvidence>,
-) -> Result<(Option<String>, Vec<SocialRelation>), PublishError> {
-    let (export_text, known) = evidence.map_or_else(Default::default, |evidence| {
-        (evidence.export_text, evidence.relations.0)
-    });
-    let relations = if official {
-        load_relations(connection, origin.post_id, origin.operation_id).await?
-    } else {
-        known
-            .iter()
-            .map(|relation| {
-                social_relation(
-                    &relation.relation_kind,
-                    &relation.target_post_id,
-                    origin.operation_id,
-                )
-            })
-            .collect::<Result<_, _>>()?
-    };
-    Ok((official_text.or(export_text), relations))
 }
 
 /// A snapshot without a text is partial, because the post has one that this service does not hold.
@@ -428,7 +418,7 @@ fn completeness(
     ))
 }
 
-/// Says why a snapshot has no text. The public resolver never supplies one.
+/// Says why a snapshot has no text.
 fn missing_text(operation_id: Uuid) -> Result<WarningEnvelope, PublishError> {
     Ok(WarningEnvelope {
         code: ErrorCode::parse("social.source.text_not_available")
@@ -440,65 +430,38 @@ fn missing_text(operation_id: Uuid) -> Result<WarningEnvelope, PublishError> {
     })
 }
 
-async fn load_capture_origin(
-    connection: &mut PgConnection,
-    capture_id: Uuid,
-) -> Result<SourceOrigin, PublishError> {
-    sqlx::query_as(
-        "select c.user_ref, c.post_id, c.captured_at, c.acquisition_method \
-         from threads_archive.captures c join threads_archive.posts p on p.post_id = c.post_id \
-         where c.capture_id = $1",
-    )
-    .bind(capture_id)
-    .fetch_optional(&mut *connection)
-    .await?
-    .ok_or(PublishError::NothingToPublish(capture_id))
-    .map(
-        |(owner, post_id, captured_at, capture_acquisition)| SourceOrigin {
-            owner,
-            post_id,
-            captured_at,
-            capture_id: Some(capture_id),
-            capture_acquisition: Some(capture_acquisition),
-            operation_id: capture_id,
-        },
-    )
-}
-
 struct StoredPost {
-    acquisition_method: String,
-    saved_authority: String,
     provider_post_id: String,
     permalink: String,
     /// The text, when the official API gave it for an account of the owner.
     official_text: Option<String>,
     /// Whether the row is an official observation of an account of the owner.
     official: bool,
+    /// When the provider published the post, from an official observation of the owner.
     published_at: Option<DateTime<Utc>>,
-    upstream_status: String,
+    updated_at: DateTime<Utc>,
 }
 
 library::from_row!(StoredPost {
-    acquisition_method,
-    saved_authority,
     provider_post_id,
     permalink,
     official_text,
     official,
     published_at,
-    upstream_status
+    updated_at
 });
 
+/// Reads the shared record of a post. What an official observation adds counts for its owner only.
 async fn load_post(
     connection: &mut PgConnection,
     owner: Uuid,
     post_id: Uuid,
-    operation_id: Uuid,
 ) -> Result<StoredPost, PublishError> {
     sqlx::query_as(
-        "select acquisition_method, saved_authority, provider_post_id, permalink, \
-                case when own.official then text_content end as official_text, own.official, \
-                published_at, upstream_status \
+        "select provider_post_id, permalink, own.official, updated_at, \
+                case when own.official and text_content ~ '\\S' then text_content end \
+                  as official_text, \
+                case when own.official then published_at end as published_at \
          from threads_archive.posts post cross join lateral ( \
            select post.acquisition_method = 'official_api' and exists ( \
              select 1 from threads_archive.accounts account \
@@ -509,36 +472,46 @@ async fn load_post(
     .bind(owner)
     .fetch_optional(&mut *connection)
     .await?
-    .ok_or(PublishError::NothingToPublish(operation_id))
+    .ok_or(PublishError::NothingToPublish(post_id))
 }
 
-/// The newest evidence of a post. An export archive counts only for the owner who supplied it.
+/// The newest raw object of a kind behind a post. An export archive counts only for the owner who
+/// supplied it.
 async fn load_raw(
     connection: &mut PgConnection,
     owner: Uuid,
     post_id: Uuid,
-    capture_id: Uuid,
-) -> Result<(Vec<u8>, i64, String), PublishError> {
-    sqlx::query_as(
+    kind: &str,
+) -> Result<Option<BlobRef>, PublishError> {
+    let raw: Option<(Vec<u8>, i64, String)> = sqlx::query_as(
         "select raw.content_hash, raw.byte_size, raw.media_type \
          from threads_archive.post_revisions revision \
          join threads_archive.raw_objects raw on raw.raw_object_id = revision.raw_object_id \
-         where revision.post_id = $1 and (raw.object_kind <> 'export_archive' or exists ( \
-           select 1 from threads_archive.export_runs run \
-           where run.user_ref = $2 and run.archive_hash = raw.content_hash)) \
+         where revision.post_id = $1 and raw.object_kind = $3 \
+           and (raw.object_kind <> 'export_archive' or exists ( \
+             select 1 from threads_archive.export_runs run \
+             where run.user_ref = $2 and run.archive_hash = raw.content_hash)) \
          order by revision.observed_at desc, revision.revision_id desc limit 1",
     )
     .bind(post_id)
     .bind(owner)
+    .bind(kind)
     .fetch_optional(&mut *connection)
-    .await?
-    .ok_or(PublishError::NothingToPublish(capture_id))
+    .await?;
+    raw.map(|(hash, length, media_type)| {
+        Ok(BlobRef {
+            owner_service: BlobOwner::parse(PRODUCER).map_err(|error| violation(post_id, error))?,
+            digest: digest_from_bytes(&hash, post_id)?,
+            media_type: MediaType::parse(&media_type).map_err(|error| violation(post_id, error))?,
+            length_bytes: u64::try_from(length).map_err(|error| violation(post_id, error))?,
+        })
+    })
+    .transpose()
 }
 
 async fn load_relations(
     connection: &mut PgConnection,
     post_id: Uuid,
-    capture_id: Uuid,
 ) -> Result<Vec<SocialRelation>, PublishError> {
     let relation_rows: Vec<(String, String)> = sqlx::query_as(
         "select relation_kind, target_provider_post_id from threads_archive.post_relations \
@@ -549,7 +522,7 @@ async fn load_relations(
     .await?;
     relation_rows
         .into_iter()
-        .map(|(kind, target)| social_relation(&kind, &target, capture_id))
+        .map(|(kind, target)| social_relation(&kind, &target, post_id))
         .collect()
 }
 
@@ -595,86 +568,51 @@ async fn ensure_source(
     .map_err(PublishError::Persistence)
 }
 
-fn acquisition_method(value: &str, capture_id: Uuid) -> Result<AcquisitionMethod, PublishError> {
+fn capture_acquisition(value: &str, subject: Uuid) -> Result<AcquisitionMethod, PublishError> {
     match value {
-        "official_api" => Ok(AcquisitionMethod::OfficialApi),
-        "data_export" => Ok(AcquisitionMethod::DataExport),
         "share_extension" => Ok(AcquisitionMethod::ShareExtension),
         "browser_extension" => Ok(AcquisitionMethod::BrowserExtension),
         "sent_link" => Ok(AcquisitionMethod::SentLink),
-        "public_resolution" => Ok(AcquisitionMethod::PublicResolution),
-        other => Err(PublishError::ContractViolation {
-            capture_id,
-            reason: format!("unsupported explicit-capture acquisition {other}"),
-        }),
+        other => Err(violation(
+            subject,
+            format!("unsupported explicit-capture acquisition {other}"),
+        )),
     }
 }
 
-fn saved_authority(value: &str, operation_id: Uuid) -> Result<SavedAuthority, PublishError> {
-    match value {
-        "authoritative_platform_state" => Ok(SavedAuthority::AuthoritativePlatformState),
-        "explicit_user_capture" => Ok(SavedAuthority::ExplicitUserCapture),
-        "export_observation" => Ok(SavedAuthority::ExportObservation),
-        "legacy_observation" => Ok(SavedAuthority::LegacyObservation),
-        other => Err(PublishError::ContractViolation {
-            capture_id: operation_id,
-            reason: format!("unsupported saved authority {other}"),
-        }),
-    }
-}
-
-fn availability(value: &str, capture_id: Uuid) -> Result<UpstreamAvailability, PublishError> {
-    match value {
-        "active" => Ok(UpstreamAvailability::Available),
-        "deleted" => Ok(UpstreamAvailability::DeletedUpstream),
-        "private_or_inaccessible"
-        | "author_unavailable"
-        | "temporarily_unavailable"
-        | "unknown" => Ok(UpstreamAvailability::Unavailable),
-        other => Err(PublishError::ContractViolation {
-            capture_id,
-            reason: format!("unsupported upstream availability {other}"),
-        }),
-    }
-}
-
-fn digest_from_bytes(bytes: &[u8], capture_id: Uuid) -> Result<ContentDigest, PublishError> {
+fn digest_from_bytes(bytes: &[u8], subject: Uuid) -> Result<ContentDigest, PublishError> {
     let rendered = hex(bytes);
     Ok(ContentDigest {
         algorithm: DigestAlgorithm::Sha256,
-        hex: DigestHex::parse(&rendered).map_err(|error| violation(capture_id, error))?,
+        hex: DigestHex::parse(&rendered).map_err(|error| violation(subject, error))?,
     })
 }
 
+/// The digest of the content alone. Knowledge keeps one analysis for each digest, so a change of
+/// the provenance must not change it.
 fn content_digest(
-    text: Option<&String>,
+    text: Option<&str>,
     relations: &[SocialRelation],
-    availability: &str,
-    acquisition: &str,
-    saved_authority: &str,
-    operation_id: Uuid,
+    subject: Uuid,
 ) -> Result<ContentDigest, PublishError> {
     let material = serde_json::to_vec(&serde_json::json!({
         "text": text,
         "relations": relations,
-        "availability": availability,
-        "acquisition": acquisition,
-        "saved_authority": saved_authority,
     }))?;
-    digest_from_bytes(&Sha256::digest(material), operation_id)
+    digest_from_bytes(&Sha256::digest(material), subject)
 }
 
 pub(crate) fn timestamp(
     value: DateTime<Utc>,
-    capture_id: Uuid,
+    subject: Uuid,
 ) -> Result<WireTimestamp, PublishError> {
     WireTimestamp::parse(&value.to_rfc3339_opts(SecondsFormat::Secs, true))
-        .map_err(|error| violation(capture_id, error))
+        .map_err(|error| violation(subject, error))
 }
 
-fn violation(capture_id: Uuid, error: impl std::fmt::Display) -> PublishError {
+fn violation(subject: Uuid, error: impl std::fmt::Display) -> PublishError {
     PublishError::ContractViolation {
-        capture_id,
+        subject,
         reason: error.to_string(),
     }
 }

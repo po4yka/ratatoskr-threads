@@ -3,10 +3,9 @@
 ## Owned schema: `threads_archive.*`
 
 - `accounts`, encrypted credentials, scopes, capabilities, expiry/status.
-- `posts`, authors, text/media revisions, canonical permalinks, raw blob references.
+- `posts`, shared between owners: canonical permalinks, and the text and revisions of the official API.
 - `post_relations` with type, direction, source/target provider ID, resolution status.
-- `captures`, acquisition, saved authority, captured time, notes/collection references.
-- resolution attempts and upstream states.
+- `captures`, acquisition, saved authority, captured time, the text that the browser showed, notes.
 - `export_runs` and `export_records`: schema/parser version, archive hash/blob, import runs, warnings, unknown records.
 - `library_posts`: each captured or imported post of an owner once, with the evidence of that owner; the read routes list it.
 - `credential_audit`, outbox/inbox. Publishing audits arrive with provider writes.
@@ -17,11 +16,8 @@ Owner scope is mandatory. Provider IDs are stable identities. Relations are uniq
 
 ## Item 9 lifecycle state
 
-- `media.retention_class`, deadline, and reason distinguish metadata from authorized complete bytes.
 - `deletion_operations` and `deletion_effects` retain only identifiers, closed actions, and counts;
   `local_source_removals` prevents resurrection; `blob_deletion_tasks` makes external cleanup retryable.
-- `reresolution_runs/items` persist finite ceilings, reservations, deterministic candidates, skips,
-  and outcomes.
 - `export_reprocessing_runs/items` bind one retained receipt and exact parser to plan/state
   fingerprints and committed checkpoints. They are operational history, not schema migrations.
 

@@ -1,7 +1,7 @@
 //! Closed inventory used to prove owner deletion remains complete as storage evolves.
 
-mod guard;
 mod inventory;
+mod source;
 
 use crate::{Database, PersistenceError, library};
 use uuid::Uuid;
@@ -271,57 +271,7 @@ async fn build_plan(
         .collect::<Vec<_>>();
     match request.target {
         DeletionTarget::Capture(capture_id) => {
-            let post_id = plan_capture(transaction, &mut effects, capture_id).await?;
-            if let Some(post_id) = post_id {
-                let (other_holdings, posts, revisions, raw_objects, media, relations, sources, source_revisions, analysis_links): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
-                    "select \
-                       (select count(*) from threads_archive.captures \
-                        where user_ref = $2 and post_id = $3 and capture_id <> $1) \
-                       + (select count(*) from threads_archive.library_posts \
-                        join threads_archive.posts using (provider_post_id) \
-                        where user_ref = $2 and post_id = $3 and data_export_id is not null), \
-                       (select count(*) from threads_archive.posts where post_id = $3), \
-                       (select count(*) from threads_archive.post_revisions where post_id = $3), \
-                       (select count(distinct raw.raw_object_id) from threads_archive.raw_objects raw \
-                        join threads_archive.post_revisions rev on rev.raw_object_id = raw.raw_object_id \
-                        where rev.post_id = $3), \
-                       (select count(*) from threads_archive.media where post_id = $3), \
-                       (select count(*) from threads_archive.post_relations \
-                        where referencing_post_id = $3 or target_post_id = $3), \
-                       (select count(*) from threads_archive.social_sources \
-                        where user_ref = $2 and post_id = $3), \
-                       (select count(*) from threads_archive.social_source_revisions revision \
-                        join threads_archive.social_sources source \
-                          on source.social_source_id = revision.social_source_id \
-                        where source.user_ref = $2 and source.post_id = $3), \
-                       (select count(*) from threads_archive.social_analysis_links link \
-                        join threads_archive.social_sources source \
-                          on source.social_source_id = link.social_source_id \
-                        where source.user_ref = $2 and source.post_id = $3)",
-                )
-                .bind(capture_id)
-                .bind(request.user_ref)
-                .bind(post_id)
-                .fetch_one(&mut **transaction)
-                .await
-                .map_err(PersistenceError::Query)?;
-                if other_holdings > 0 {
-                    for (class, count) in [
-                        (OwnedDataClass::Posts, posts),
-                        (OwnedDataClass::PostRevisions, revisions),
-                        (OwnedDataClass::RawObjects, raw_objects),
-                        (OwnedDataClass::Media, media),
-                        (OwnedDataClass::PostRelations, relations),
-                        (OwnedDataClass::SocialSources, sources),
-                        (OwnedDataClass::SocialSourceRevisions, source_revisions),
-                        (OwnedDataClass::SocialAnalysisLinks, analysis_links),
-                        (OwnedDataClass::RawObjectBlob, raw_objects),
-                        (OwnedDataClass::MediaBlob, media),
-                    ] {
-                        set_effect(&mut effects, class, DeletionAction::RetainShared, count);
-                    }
-                }
-            }
+            plan_capture(transaction, &mut effects, request.user_ref, capture_id).await?;
         }
         DeletionTarget::Connection(account_id) => {
             plan_connection(transaction, &mut effects, account_id).await?;
@@ -333,32 +283,14 @@ async fn build_plan(
     })
 }
 
-/// Counts what belongs to the capture alone, and returns its post.
+/// Counts the capture, and what stays because something else holds the post.
 async fn plan_capture(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     effects: &mut [DeletionEffectCount],
+    owner: Uuid,
     capture_id: Uuid,
-) -> Result<Option<Uuid>, PrivacyDeletionError> {
+) -> Result<(), PrivacyDeletionError> {
     set_count(effects, OwnedDataClass::Captures, 1);
-    let (post_id, resolutions, reresolution_items, tombstones): (Option<Uuid>, i64, i64, i64) =
-        sqlx::query_as(
-            "select \
-           (select post_id from threads_archive.captures where capture_id = $1), \
-           (select count(*) from threads_archive.capture_resolutions where capture_id = $1), \
-           (select count(*) from threads_archive.reresolution_items where capture_id = $1), \
-           (select count(*) from threads_archive.tombstones where capture_id = $1)",
-        )
-        .bind(capture_id)
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-    set_count(effects, OwnedDataClass::CaptureResolutions, resolutions);
-    set_count(
-        effects,
-        OwnedDataClass::ReresolutionItems,
-        reresolution_items,
-    );
-    set_count(effects, OwnedDataClass::Tombstones, tombstones);
     if let Some(kept) = library::holding_of_capture(transaction, capture_id).await? {
         let action = if kept {
             DeletionAction::RetainShared
@@ -367,7 +299,68 @@ async fn plan_capture(
         };
         set_effect(effects, OwnedDataClass::LibraryPosts, action, 1);
     }
-    Ok(post_id)
+    let post_id: Uuid =
+        sqlx::query_scalar("select post_id from threads_archive.captures where capture_id = $1")
+            .bind(capture_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(PersistenceError::Query)?;
+    if !library::held_elsewhere(transaction, owner, post_id, Some(capture_id), None).await? {
+        return Ok(());
+    }
+    let (posts, revisions, raw_objects, relations, sources, source_revisions, analysis_links): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "with target as (select post_id from threads_archive.captures where capture_id = $1), \
+              source as (select social_source_id from threads_archive.social_sources \
+                         join target using (post_id) where user_ref = $2) \
+         select \
+           (select count(*) from target), \
+           (select count(*) from threads_archive.post_revisions join target using (post_id)), \
+           (select count(distinct raw_object_id) from threads_archive.post_revisions \
+            join target using (post_id)), \
+           (select count(*) from threads_archive.post_relations relation join target \
+            on target.post_id in (relation.referencing_post_id, relation.target_post_id)), \
+           (select count(*) from source), \
+           (select count(*) from threads_archive.social_source_revisions \
+            join source using (social_source_id)), \
+           (select count(*) from threads_archive.social_analysis_links \
+            join source using (social_source_id))",
+    )
+    .bind(capture_id)
+    .bind(owner)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(PersistenceError::Query)?;
+    for (class, count) in [
+        (OwnedDataClass::Posts, posts),
+        (OwnedDataClass::PostRevisions, revisions),
+        (OwnedDataClass::RawObjects, raw_objects),
+        (OwnedDataClass::PostRelations, relations),
+        (OwnedDataClass::SocialSources, sources),
+        (OwnedDataClass::RawObjectBlob, raw_objects),
+    ] {
+        set_effect(effects, class, DeletionAction::RetainShared, count);
+    }
+    // The text of the capture goes also from what was published, see `source::forget_text`.
+    let action = if source::only_place_of_its_text(transaction, capture_id).await? {
+        DeletionAction::Delete
+    } else {
+        DeletionAction::RetainShared
+    };
+    for (class, count) in [
+        (OwnedDataClass::SocialSourceRevisions, source_revisions),
+        (OwnedDataClass::SocialAnalysisLinks, analysis_links),
+    ] {
+        set_effect(effects, class, action, count);
+    }
+    Ok(())
 }
 
 async fn plan_connection(
@@ -444,18 +437,14 @@ async fn apply_target_rows(
 ) -> Result<(), PrivacyDeletionError> {
     match request.target {
         DeletionTarget::Capture(capture_id) => {
-            let post_id: Option<Uuid> = sqlx::query_scalar(
+            let post_id: Uuid = sqlx::query_scalar(
                 "select post_id from threads_archive.captures where capture_id = $1",
             )
             .bind(capture_id)
             .fetch_one(&mut **transaction)
             .await
             .map_err(PersistenceError::Query)?;
-            if let Some(post_id) = post_id {
-                remove_final_owner_source(transaction, request, post_id).await?;
-            } else {
-                guard::guard_unresolved(transaction, request.operation_id, capture_id).await?;
-            }
+            source::remove_unheld(transaction, request, post_id).await?;
             sqlx::query(
                 "update threads_archive.social_sources source set first_capture_id = (\
                    select capture_id from threads_archive.captures candidate \
@@ -467,41 +456,17 @@ async fn apply_target_rows(
             .execute(&mut **transaction)
             .await
             .map_err(PersistenceError::Query)?;
-            sqlx::query(
-                "delete from threads_archive.tombstones \
-                 where capture_id = $1 and post_id is null",
-            )
-            .bind(capture_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(PersistenceError::Query)?;
-            sqlx::query(
-                "update threads_archive.tombstones set capture_id = null \
-                 where capture_id = $1 and post_id is not null",
-            )
-            .bind(capture_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(PersistenceError::Query)?;
-            sqlx::query("delete from threads_archive.reresolution_items where capture_id = $1")
-                .bind(capture_id)
-                .execute(&mut **transaction)
-                .await
-                .map_err(PersistenceError::Query)?;
-            sqlx::query("delete from threads_archive.capture_resolutions where capture_id = $1")
-                .bind(capture_id)
-                .execute(&mut **transaction)
-                .await
-                .map_err(PersistenceError::Query)?;
+            let forget = source::only_place_of_its_text(transaction, capture_id).await?;
             library::remove_captured(transaction, capture_id).await?;
             sqlx::query("delete from threads_archive.captures where capture_id = $1")
                 .bind(capture_id)
                 .execute(&mut **transaction)
                 .await
                 .map_err(PersistenceError::Query)?;
-            if let Some(post_id) = post_id {
-                remove_unreferenced_post(transaction, request.operation_id, post_id).await?;
+            if forget {
+                source::forget_text(transaction, request, post_id).await?;
             }
+            remove_unreferenced_post(transaction, request.operation_id, post_id).await?;
         }
         DeletionTarget::Connection(account_id) => {
             let post_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -512,13 +477,17 @@ async fn apply_target_rows(
             .await
             .map_err(PersistenceError::Query)?;
             for post_id in &post_ids {
-                remove_final_owner_source(transaction, request, *post_id).await?;
+                source::remove_unheld(transaction, request, *post_id).await?;
             }
-            sqlx::query("update threads_archive.posts set account_id = null where account_id = $1")
-                .bind(account_id)
-                .execute(&mut **transaction)
-                .await
-                .map_err(PersistenceError::Query)?;
+            // The text belongs to the owner of the account, and the row can outlive the connection.
+            sqlx::query(
+                "update threads_archive.posts set account_id = null, text_content = null \
+                 where account_id = $1",
+            )
+            .bind(account_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(PersistenceError::Query)?;
             for statement in [
                 "delete from threads_archive.credentials where account_id = $1",
                 "delete from threads_archive.credential_audit where account_id = $1",
@@ -536,94 +505,6 @@ async fn apply_target_rows(
                 remove_unreferenced_post(transaction, request.operation_id, post_id).await?;
             }
         }
-    }
-    Ok(())
-}
-
-async fn remove_final_owner_source(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    request: DeletionRequest,
-    post_id: Uuid,
-) -> Result<(), PrivacyDeletionError> {
-    let (capture_id, account_id) = match request.target {
-        DeletionTarget::Capture(id) => (Some(id), None),
-        DeletionTarget::Connection(id) => (None, Some(id)),
-    };
-    let held = library::held_elsewhere(
-        transaction,
-        request.user_ref,
-        post_id,
-        capture_id,
-        account_id,
-    );
-    if held.await? {
-        return Ok(());
-    }
-    let source_ids: Vec<Uuid> = sqlx::query_scalar(
-        "select social_source_id from threads_archive.social_sources \
-         where user_ref = $1 and post_id = $2 order by social_source_id",
-    )
-    .bind(request.user_ref)
-    .bind(post_id)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(PersistenceError::Query)?;
-    // A fact names its capture or its post as the correlation, and a report names its capture as
-    // the aggregate.
-    let mut queued_under = vec![format!("post:{post_id}")];
-    queued_under.extend(capture_id.map(|id| format!("capture:{id}")));
-    for source_id in source_ids {
-        sqlx::query(
-            "delete from threads_archive.outbox \
-             where payload ->> 'tenant_id' = $1 and subject <> 'evt.social.source.removed.v1' \
-               and (payload ->> 'correlation_id' = any($2) or payload ->> 'aggregate_id' = any($2))",
-        )
-        .bind(format!("user:{}", request.user_ref))
-        .bind(&queued_under)
-        .execute(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-        crate::publishing::append_removal(
-            transaction,
-            request.user_ref,
-            source_id,
-            request.operation_id,
-        )
-        .await
-        .map_err(|_| PrivacyDeletionError::Publication)?;
-        sqlx::query(
-            "insert into threads_archive.local_source_removals \
-             (user_ref, social_source_id, post_id, operation_id, reason, removed_at) \
-             values ($1, $2, $3, $4, 'user_requested', now()) \
-             on conflict (user_ref, social_source_id) do update set post_id = excluded.post_id, \
-             operation_id = excluded.operation_id, removed_at = excluded.removed_at",
-        )
-        .bind(request.user_ref)
-        .bind(source_id)
-        .bind(post_id)
-        .bind(request.operation_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-        sqlx::query(
-            "delete from threads_archive.social_analysis_links where social_source_id = $1",
-        )
-        .bind(source_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-        sqlx::query(
-            "delete from threads_archive.social_source_revisions where social_source_id = $1",
-        )
-        .bind(source_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-        sqlx::query("delete from threads_archive.social_sources where social_source_id = $1")
-            .bind(source_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(PersistenceError::Query)?;
     }
     Ok(())
 }
@@ -646,22 +527,6 @@ async fn remove_unreferenced_post(
     if captures > 0 || sources > 0 || official > 0 {
         return Ok(());
     }
-    let media_blobs: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        "select blob_ref, content_hash from threads_archive.media \
-         where post_id = $1 and blob_ref is not null and content_hash is not null",
-    )
-    .bind(post_id)
-    .fetch_all(&mut **transaction)
-    .await
-    .map_err(PersistenceError::Query)?;
-    for (blob_ref, content_hash) in media_blobs {
-        schedule_blob_task(transaction, operation_id, blob_ref, content_hash).await?;
-    }
-    sqlx::query("delete from threads_archive.media where post_id = $1")
-        .bind(post_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
     sqlx::query(
         "delete from threads_archive.post_relations \
          where referencing_post_id = $1 or target_post_id = $1",
@@ -706,11 +571,6 @@ async fn remove_unreferenced_post(
                 .map_err(PersistenceError::Query)?;
         }
     }
-    sqlx::query("delete from threads_archive.tombstones where post_id = $1")
-        .bind(post_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
     sqlx::query("delete from threads_archive.posts where post_id = $1")
         .bind(post_id)
         .execute(&mut **transaction)
@@ -753,8 +613,6 @@ pub enum OwnedDataClass {
     BlobDeletionTasks,
     /// `threads_archive.captures`.
     Captures,
-    /// `threads_archive.capture_resolutions`.
-    CaptureResolutions,
     /// `threads_archive.credentials`.
     Credentials,
     /// `threads_archive.credential_audit`.
@@ -777,8 +635,6 @@ pub enum OwnedDataClass {
     LibraryPosts,
     /// `threads_archive.local_source_removals`.
     LocalSourceRemovals,
-    /// `threads_archive.media`.
-    Media,
     /// `threads_archive.outbox`.
     Outbox,
     /// `threads_archive.post_relations`.
@@ -789,22 +645,14 @@ pub enum OwnedDataClass {
     Posts,
     /// `threads_archive.raw_objects`.
     RawObjects,
-    /// `threads_archive.reresolution_items`.
-    ReresolutionItems,
-    /// `threads_archive.reresolution_runs`.
-    ReresolutionRuns,
     /// `threads_archive.social_analysis_links`.
     SocialAnalysisLinks,
     /// `threads_archive.social_source_revisions`.
     SocialSourceRevisions,
     /// `threads_archive.social_sources`.
     SocialSources,
-    /// `threads_archive.tombstones`.
-    Tombstones,
     /// A `raw_objects.blob_ref` service-owned object.
     RawObjectBlob,
-    /// A `media.blob_ref` provider-media object.
-    MediaBlob,
     /// An immutable `export_runs.archive_blob_ref` object.
     ExportArchiveBlob,
 }

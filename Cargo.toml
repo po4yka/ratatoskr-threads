@@ -19,12 +19,12 @@ ratatoskr-threads-archive           = { version = "=0.1.0", path = "crates/threa
 # The social-source and event-envelope wire contracts are pinned to the accepted
 # producer/Knowledge boundary revision. The full revision, rather than the
 # transport URL, is the compatibility guarantee until registry publication.
-ratatoskr-social-contracts    = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "c60d3f803a79c3a164eee8dbca819b1091c37b14" }
-ratatoskr-event-envelope      = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "c60d3f803a79c3a164eee8dbca819b1091c37b14" }
-ratatoskr-error-contracts     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "c60d3f803a79c3a164eee8dbca819b1091c37b14" }
-ratatoskr-identifiers         = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "c60d3f803a79c3a164eee8dbca819b1091c37b14" }
-ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "c60d3f803a79c3a164eee8dbca819b1091c37b14" }
-ratatoskr-service-runtime     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "c60d3f803a79c3a164eee8dbca819b1091c37b14" }
+ratatoskr-social-contracts    = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
+ratatoskr-event-envelope      = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
+ratatoskr-error-contracts     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
+ratatoskr-identifiers         = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
+ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
+ratatoskr-service-runtime     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
 
 # ---- async runtime and HTTP ----
 tokio      = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
@@ -35,12 +35,6 @@ nkeys         = "0.6.0"
 futures-util = "0.3.34"
 tower      = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
-# `rustls-no-provider`: the oEmbed client gets a complete rustls configuration instead of the one
-# reqwest builds: the aws-lc-rs provider and the bundled webpki roots (not the host certificate store). It installs no
-# process-wide provider.
-reqwest      = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls-no-provider"] }
-rustls       = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-webpki-roots = "1.0.12"
 
 # ---- persistence ----
 # No `migrate` feature: the schema is one file, `include_str!`d into the binary by

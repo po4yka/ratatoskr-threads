@@ -5,10 +5,10 @@
 - **Account connection** (in code, not offered by the product): identity, credentials, scopes, capabilities, status.
 - **Post:** provider content node.
 - **Relation:** reply-to, thread-root, quote, repost, or other documented edge.
-- **Capture:** explicit local save request with canonical permalink and context; the submitted URL text is preserved beside the canonical form.
-- **Acquisition method:** how a source arrived — official API, an explicit capture lane (mobile share target, browser extension, Telegram), public resolution, Data Export, or legacy import.
+- **Capture:** explicit local save request with canonical permalink, context and, from the browser extension, the text of the post; the submitted URL text is preserved beside the canonical form.
+- **Acquisition method:** how a source arrived — official API, an explicit capture lane (mobile share target, browser extension, Telegram), Data Export, or legacy import. The contract also has public resolution, which no lane uses.
 - **Saved authority:** explicit user capture, export observation, authoritative platform state, or legacy observation.
-- **Unavailable state:** private, deleted, unsupported, blocked, expired, or unresolved.
+- **Availability:** what the evidence shows about the post. A link without a text shows nothing.
 - **Export snapshot:** immutable archive and parser/completeness report.
 
 ## Invariants
@@ -23,12 +23,8 @@
 
 ## Lifecycle terms
 
-- **Media fetch lease:** immutable finite authorization created only after every rights/type/lifetime
-  and storage guard is known and available.
-- **Local source removal:** owner-library state, distinct from an upstream availability tombstone.
+- **Local source removal:** owner-library state, distinct from a deletion at the provider.
 - **Deletion plan:** total content-free classification of every owned row/blob class for one target.
-- **Re-resolution run:** due public refresh work admitted within item/request/byte/deadline,
-  concurrency, and endpoint budgets.
 - **Parser reprocessing:** deterministic reinterpretation of one verified retained export using an
   exact registered parser. It is not a database migration.
 

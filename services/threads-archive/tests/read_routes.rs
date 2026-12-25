@@ -26,13 +26,9 @@ use uuid::Uuid;
 use ratatoskr_threads_archive::Database;
 use ratatoskr_threads_archive::browser_capture_command::{BrowserCaptureCommand, Intake};
 use ratatoskr_threads_archive::browser_capture_inbox::accept;
-use ratatoskr_threads_archive::capture::{CaptureStore, UnavailabilityObservation};
 use ratatoskr_threads_archive::data_export::{DataExportStore, ExportReceipt, ReceiptOutcome};
-use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
 use ratatoskr_threads_archive::privacy_deletion::{DeletionRequest, DeletionStore, DeletionTarget};
-use ratatoskr_threads_archive::public_resolution::{
-    PublicResolutionStore, RawObjectStore, parse_observation,
-};
+use ratatoskr_threads_archive::raw_objects::RawObjectStore;
 use ratatoskr_threads_archive::test_support::TestDatabase;
 use ratatoskr_threads_archive_service::product_router;
 
@@ -72,10 +68,20 @@ impl Archive {
         RawObjectStore::new(&self.raw_root)
     }
 
-    /// Delivers the command that Platform sends for a browser capture.
+    /// Delivers the command that Platform sends for a browser capture without a text.
     async fn capture(&self, owner: Uuid, code: &str, offset_seconds: i64) -> Uuid {
+        self.capture_with(owner, code, offset_seconds, None).await
+    }
+
+    async fn capture_with(
+        &self,
+        owner: Uuid,
+        code: &str,
+        offset_seconds: i64,
+        text: Option<&str>,
+    ) -> Uuid {
         let operation = Uuid::now_v7();
-        let command = json!({
+        let mut command = json!({
             "command_id": Uuid::now_v7(),
             "command_type": "social.capture.requested.v1",
             "issued_at": "2026-08-17T06:30:00Z",
@@ -95,6 +101,9 @@ impl Archive {
                 "saved_authority": "explicit_user_capture",
             },
         });
+        if let Some(text) = text {
+            command["payload"]["text"] = text.into();
+        }
         let command = match BrowserCaptureCommand::intake(command.to_string().as_bytes()) {
             Intake::Accepted(command) => command,
             other => panic!("the synthetic command is refused: {other:?}"),
@@ -110,31 +119,6 @@ impl Archive {
             .expect("the capture is accepted");
         transaction.commit().await.expect("the capture commits");
         capture_id
-    }
-
-    async fn resolve(&self, capture_id: Uuid, code: &str) {
-        let body = json!({
-            "provider_name": "Threads",
-            "url": link(code),
-            "html": "<blockquote>Words of the embed</blockquote>",
-        })
-        .to_string();
-        let requested =
-            CanonicalizedUrl::try_from(link(code).as_str()).expect("a supported permalink");
-        let post = parse_observation(requested.permalink(), &body).expect("a valid answer");
-        PublicResolutionStore::new(self.database(), self.raw())
-            .record(capture_id, &post, body.as_bytes())
-            .await
-            .expect("the capture resolves");
-    }
-
-    async fn gone(&self, capture_id: Uuid) {
-        let deleted =
-            UnavailabilityObservation::deleted("provider-gone".to_owned()).expect("valid");
-        CaptureStore::new(self.database())
-            .record_observation(capture_id, &deleted)
-            .await
-            .expect("the deletion is recorded");
     }
 
     async fn receive(&self, owner: Uuid, archive: &[u8]) -> ExportReceipt {
@@ -291,11 +275,10 @@ async fn published(database: &Database, owner: Uuid) -> Vec<Value> {
 async fn posts_come_newest_first_with_their_own_provenance() {
     let archive = Archive::new().await;
     let database = archive.database();
-    let resolved = archive.capture(OWNER, "Resolved1", 100).await;
-    archive.resolve(resolved, "Resolved1").await;
-    let gone = archive.capture(OWNER, "Gone1", 300).await;
-    archive.gone(gone).await;
-    archive.capture(OWNER, "Pending1", 400).await;
+    archive
+        .capture_with(OWNER, "Shown1", 100, Some("Words that the browser showed"))
+        .await;
+    archive.capture(OWNER, "Link1", 400).await;
     let run_id = archive
         .import(
             OWNER,
@@ -318,31 +301,34 @@ async fn posts_come_newest_first_with_their_own_provenance() {
     assert!(order.is_sorted_by(|left, right| left >= right), "{order:?}");
     assert_eq!(
         links.iter().copied().collect::<BTreeSet<_>>(),
-        ["Resolved1", "Gone1", "Pending1", "Imported1"]
+        ["Shown1", "Link1", "Imported1"]
             .map(link)
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>()
     );
 
-    let (pending, _) = post_of(database, OWNER, "Pending1").await;
+    let (link_only, _) = post_of(database, OWNER, "Link1").await;
     assert_eq!(
-        pending["availability"],
+        link_only["availability"],
         json!({"state": "unknown", "observed_at": null})
     );
-    let (gone, _) = post_of(database, OWNER, "Gone1").await;
-    assert_eq!(gone["availability"]["state"], "deleted");
-    let (resolved, post) = post_of(database, OWNER, "Resolved1").await;
-    assert_eq!(resolved["availability"]["state"], "available");
-    assert_eq!(resolved["author"], "author");
-    assert_eq!(resolved["collected_at"], "2026-08-17T06:31:40Z");
+    assert_eq!(link_only["excerpt"], Value::Null);
+    let (shown, post) = post_of(database, OWNER, "Shown1").await;
     assert_eq!(
-        resolved["acquisition"],
+        shown["availability"],
+        json!({"state": "available", "observed_at": "2026-08-17T06:31:40Z"}),
+        "the browser of the owner showed the post at that time"
+    );
+    assert_eq!(shown["author"], "author");
+    assert_eq!(shown["collected_at"], "2026-08-17T06:31:40Z");
+    assert_eq!(
+        shown["acquisition"],
         json!({"method": "browser_extension", "saved_authority": "explicit_user_capture",
                "data_export_id": null})
     );
-    assert_eq!(resolved["excerpt"], Value::Null);
-    assert_eq!(post["text"], Value::Null, "the embed HTML is no text");
+    assert_eq!(shown["excerpt"], "Words that the browser showed");
+    assert_eq!(post["text"], "Words that the browser showed");
     assert_eq!(post["relations"], json!([]));
     assert_eq!(post["media"], json!([]));
     let (imported, post) = post_of(database, OWNER, "Imported1").await;
@@ -354,7 +340,7 @@ async fn posts_come_newest_first_with_their_own_provenance() {
         json!({"method": "data_export", "saved_authority": "export_observation",
                "data_export_id": run_id})
     );
-    for forbidden in ["Words of the embed", "blob", "sha256", "provider-gone"] {
+    for forbidden in ["blob", "sha256"] {
         assert!(!page.to_string().contains(forbidden), "{forbidden}: {page}");
     }
     archive.drop().await;
@@ -365,8 +351,7 @@ async fn posts_come_newest_first_with_their_own_provenance() {
 async fn a_captured_and_imported_post_is_one_item_with_the_id_of_its_facts() {
     let archive = Archive::new().await;
     let database = archive.database();
-    let first = archive.capture(OWNER, "Both1", 0).await;
-    archive.resolve(first, "Both1").await;
+    archive.capture_with(OWNER, "Both1", 0, Some("shown")).await;
     let run_id = archive
         .import(
             OWNER,
@@ -376,8 +361,9 @@ async fn a_captured_and_imported_post_is_one_item_with_the_id_of_its_facts() {
             ),
         )
         .await;
-    let second = archive.capture(OWNER, "Both2", 50).await;
-    archive.resolve(second, "Both2").await;
+    archive
+        .capture_with(OWNER, "Both2", 50, Some("shown"))
+        .await;
 
     let facts = published(database, OWNER).await;
     assert_eq!(facts.len(), 2);
@@ -421,16 +407,13 @@ async fn an_export_of_another_user_adds_nothing_to_a_capture() {
             ),
         )
         .await;
-    let capture = archive.capture(OWNER, "Shared1", 0).await;
-    archive.gone(capture).await;
-    archive.resolve(capture, "Shared1").await;
+    archive.capture(OWNER, "Shared1", 0).await;
     archive
         .import(
             OTHER,
             &export(&[("Shared1", Some("newer words"))], &json!([])),
         )
         .await;
-    archive.gone(capture).await;
 
     let (_, post) = post_of(database, OWNER, "Shared1").await;
     assert_eq!(post["text"], Value::Null);
@@ -441,7 +424,8 @@ async fn an_export_of_another_user_adds_nothing_to_a_capture() {
     assert_eq!(facts[0].get("text"), None);
     assert_eq!(facts[0].get("relations"), None);
     assert_eq!(
-        facts[0]["raw_blob"]["media_type"], "application/json",
+        facts[0].get("raw_blob"),
+        None,
         "the evidence of a capture is never the archive of another user"
     );
     let (_, theirs) = post_of(database, OTHER, "Shared1").await;
@@ -548,10 +532,8 @@ async fn data_exports_show_their_counts_and_their_completeness() {
     let archive = Archive::new().await;
     let database = archive.database();
     for code in ["Shared1", "OnlyHere1"] {
-        let capture = archive.capture(OWNER, code, 0).await;
-        archive.resolve(capture, code).await;
+        archive.capture(OWNER, code, 0).await;
     }
-    archive.capture(OWNER, "Pending1", 0).await;
     let done = archive
         .import(
             OWNER,
@@ -573,7 +555,7 @@ async fn data_exports_show_their_counts_and_their_completeness() {
     assert_eq!(completeness["matched"], 1);
     assert_eq!(completeness["export_only"], 1);
     assert_eq!(completeness["capture_only"], 1);
-    assert_eq!(completeness["not_comparable"], 1);
+    assert_eq!(completeness["not_comparable"], 0);
     assert_eq!(
         completeness["warnings"],
         json!(["unknown_export_sections_preserved"])
@@ -631,16 +613,16 @@ async fn a_deleted_capture_leaves_the_list_unless_something_else_holds_the_post(
     let archive = Archive::new().await;
     let database = archive.database();
     let only = archive.capture(OWNER, "Only1", 0).await;
-    archive.resolve(only, "Only1").await;
-    let pending = archive.capture(OWNER, "Pending1", 0).await;
+    let shown = archive
+        .capture_with(OWNER, "Shown1", 0, Some("Words"))
+        .await;
     let twice = archive.capture(OWNER, "Twice1", 0).await;
     archive.capture(OWNER, "Twice1", 10).await;
     let exported = archive.capture(OWNER, "Exported1", 0).await;
-    archive.resolve(exported, "Exported1").await;
     archive
         .import(OWNER, &export(&[("Exported1", Some("kept"))], &json!([])))
         .await;
-    for capture_id in [only, pending, twice, exported] {
+    for capture_id in [only, shown, twice, exported] {
         let request = DeletionRequest {
             operation_id: Uuid::now_v7(),
             user_ref: OWNER,
@@ -670,12 +652,8 @@ async fn a_deleted_capture_leaves_the_list_unless_something_else_holds_the_post(
     .fetch_all(database.pool())
     .await
     .expect("the outbox reads");
-    assert_eq!(
-        removed.len(),
-        1,
-        "a data export still holds the other source"
-    );
-    assert_ne!(listed["source_id"], removed[0]);
+    assert_eq!(removed.len(), 2, "something still holds the two others");
+    assert!(removed.iter().all(|id| listed["source_id"] != id.as_str()));
     archive.drop().await;
 }
 
@@ -822,13 +800,10 @@ async fn the_examples_are_what_the_handlers_answer() {
         .execute(database.pool())
         .await
         .expect("the receipt time is fixed");
-    let captured = archive.capture(OWNER, "Example1", 0).await;
-    archive.resolve(captured, "Example1").await;
-    sqlx::query("update threads_archive.capture_resolutions set observed_at = $1")
-        .bind(at(60))
-        .execute(database.pool())
-        .await
-        .expect("the observation time is fixed");
+    let words = "A post as the browser of the user showed it";
+    archive
+        .capture_with(OWNER, "Example1", 0, Some(words))
+        .await;
     DataExportStore::new(database, archive.raw())
         .import(&receipt)
         .await

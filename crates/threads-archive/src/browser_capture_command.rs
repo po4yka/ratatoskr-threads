@@ -13,7 +13,7 @@ use crate::capture::{CaptureMethod, ClientSource};
 use crate::permalink::CanonicalizedUrl;
 
 /// A validated command owned by this provider.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BrowserCaptureCommand {
     command_id: Uuid,
     user_ref: Uuid,
@@ -26,6 +26,20 @@ pub struct BrowserCaptureCommand {
     acquisition: AcquisitionMethod,
     lane: (CaptureMethod, ClientSource),
     saved_authority: SavedAuthority,
+    text: Option<String>,
+}
+
+/// Leaves out the text and the links, so that a log can never show what the user saved.
+impl std::fmt::Debug for BrowserCaptureCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BrowserCaptureCommand")
+            .field("command_id", &self.command_id)
+            .field("operation_id", &self.operation_id)
+            .field("acquisition", &self.acquisition)
+            .field("has_text", &self.text.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A Threads command that was refused, with what is still known about whom to answer.
@@ -189,6 +203,13 @@ impl BrowserCaptureCommand {
             DigestAlgorithm::Sha256 => format!("sha256:{}", payload.idempotency_key.hex),
             _ => return Err(BrowserCaptureCommandError::UnsupportedIdempotencyDigest),
         };
+        // The contract lets only the extension state a text, because only there the browser of the
+        // user showed the post. White space says nothing.
+        let text = payload
+            .text
+            .filter(|_| payload.acquisition == AcquisitionMethod::BrowserExtension)
+            .map(|text| text.to_string())
+            .filter(|text| !text.trim().is_empty());
         Ok(Self {
             command_id: envelope.command_id.0,
             user_ref,
@@ -201,6 +222,7 @@ impl BrowserCaptureCommand {
             acquisition: payload.acquisition,
             lane,
             saved_authority: payload.saved_authority,
+            text,
         })
     }
 
@@ -300,5 +322,11 @@ impl BrowserCaptureCommand {
     #[must_use]
     pub const fn saved_authority(&self) -> SavedAuthority {
         self.saved_authority
+    }
+
+    /// The text of the post as the browser of the user showed it.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
     }
 }

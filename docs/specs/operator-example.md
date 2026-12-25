@@ -14,9 +14,6 @@ configuration loader once its absolute paths exist.
 | Database URL | role `ratatoskr_threads`, a placeholder password, `@127.0.0.1:5432/ratatoskr` (the shared database) |
 | Bus URL | `nats://127.0.0.1:4222` |
 | NKey seed path | `/etc/ratatoskr/threads.nkey` |
-| oEmbed endpoint | `https://graph.threads.com/oembed` |
-| Raw object root | `/mnt/nvme/ratatoskr/blobs/ratatoskr-threads` |
-| Attempts, batch size, poll interval | the defaults in [`capture-resolution`](capture-resolution.md) |
 | Resend delay and cap | the defaults in [`removal-acknowledgement`](removal-acknowledgement.md) |
 
 ## `deploy/systemd/ratatoskr-threads.service`
@@ -26,7 +23,7 @@ configuration loader once its absolute paths exist.
   stops the start.
 - `SupplementaryGroups=ratatoskr` lets the process reach `/etc/ratatoskr` and the log directory. The user, the
   groups and the directories belong to the host, and the unit does not create them.
-- The process can write only the raw object root of the example. Its output goes to
+- The process writes no file. Its output goes to
   `/mnt/nvme/ratatoskr/logs/threads.log`.
 - systemd starts the process again 10 seconds after any exit. `TimeoutStopSec=35s` is longer than the default
   shutdown window of 10 seconds; raise both together.

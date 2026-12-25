@@ -43,11 +43,11 @@ What a user can read from the archive: their captured and imported posts, and th
 | `collected_at` | The time of the capture, or the receipt time of the export. The first of them stays |
 | `media` | Always empty. No lane of this service records media facts yet |
 | `acquisition` | `method` and `saved_authority` of the newest capture, or `data_export` and `export_observation` without one, and `data_export_id`, the first export that named the post, or `null` |
-| `availability` | `state` and `observed_at` of the newest observation through a capture of the user. `unknown` without one |
+| `availability` | `available` with `observed_at`, the capture time of the newest text that the browser of the user showed. Otherwise `unknown` and `null` |
 
-- `state` is `available`, `deleted`, `private_or_inaccessible`, `author_unavailable`, `temporarily_unavailable` or `unknown`. A failed request to Threads changes nothing here.
-- A post that was only captured has no text. Public resolution gives none ([public-resolution.md](public-resolution.md)), and the answer says `null`, never an empty string.
-- The text of an imported post is plain text of the export, not markup. A client escapes it before it shows it.
+- `available` says that the post could be read in the browser at `observed_at`, and nothing about now. `unknown` is a post that nobody has shown: a saved link, or a post that only an export names. Nobody asks Threads whether a post still exists, so no other state occurs.
+- `text` is the text of the Data Export of the user or, without one, the text with the newest capture time that the browser extension sent. A capture without a text never hides it. A post without any text says `null`, never an empty string.
+- A text is plain text, not markup. A client escapes it before it shows it.
 - `saved_authority` is `explicit_user_capture` or `export_observation`. Neither says that the post is in the native Saved list of Threads now. No member says so, because Threads offers no interface that reads that list.
 - One post is one item for a user, whether they captured it, imported it, or both, and however often. A second capture or an import does not move it.
 - The archive shares its post records between users. A text, a relation and an availability come only from the captures and the exports of the user who asks.

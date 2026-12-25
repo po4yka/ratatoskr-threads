@@ -62,9 +62,6 @@ fn lifecycle_metrics_cover_bounded_outcomes_without_sensitive_labels() {
         "threads_deletion_operations_total",
         "threads_export_reprocessing_duration_seconds",
         "threads_export_reprocessing_total",
-        "threads_media_admission_total",
-        "threads_reresolution_attempts_total",
-        "threads_reresolution_duration_seconds",
     ];
     let missing = required
         .into_iter()

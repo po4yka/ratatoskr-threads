@@ -35,8 +35,8 @@ point waits for a decision of the owner.
 - One parser exists, for the `threads-export-v1` layout. It sorts posts and directed relations, so the order
   of the archive entries never changes the result.
 - Each post gets `data_export` acquisition and `export_observation` authority.
-- Planned: a post that a capture or the official API already stored keeps its provenance. Today the import
-  replaces its text, acquisition method and authority, and publishes an update with the export provenance.
+- The text of an import belongs to its owner and is never written to the shared post record. For a post that the
+  owner also captured, [the publication rules](social-source-publishing.md#the-snapshot) choose the text.
 - An imported post joins [the posts of its owner](read-routes.md). A post that is already there keeps its
   place. A text of the newer export replaces the older one, an empty text counts as absent, and nothing that
   the newer export leaves out is removed.

@@ -7,8 +7,7 @@ and stops. Every capability in the binary runs inside this contract.
 
 - All configuration comes from environment variables with the prefix `RATATOSKR__`; `__` separates the
   levels. An unknown key under the prefix is an error that names the key.
-- Three required values have no default. The configuration is invalid without `RATATOSKR__BUS__URL` and, once
-  that is set, without `RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT`. `check-config` accepts a missing
+- Two required values have no default. The configuration is invalid without `RATATOSKR__BUS__URL`. `check-config` accepts a missing
   `RATATOSKR__STORAGE__DATABASE_URL`, but the service refuses to start without it and exits 1.
 - A limit, such as the number of database connections, must be a positive integer.
 - The operator listener defaults to `127.0.0.1:9084`. The product listener, which carries the
@@ -52,7 +51,6 @@ error envelope.
 | `bus` | the first connection to the broker | `starting`, `disconnected`, `stopped` |
 | `outbox` | the relay | `starting`, `restarting`, `stopped`, `publish_failed` |
 | `outbox_upkeep` | the task that queues removals again and deletes old rows | `starting`, `restarting`, `stopped` |
-| `resolver` | the capture resolver | `starting`, `restarting`, `stopped` |
 | `threads_browser_capture`, `ratatoskr_threads_deletion_acks` | the consumer of the durable with that name | `starting`, `restarting`, `stopped`, `message_overdue` |
 
 - The checks `outbox`, `threads_browser_capture` and `ratatoskr_threads_deletion_acks` appear with the first
@@ -70,7 +68,7 @@ The relay, the consumers, the inbox, the supervision and the readiness come from
 - A task that stops logs its error, fails its check and starts again in the same process, after 1 second at
   first and at most 30 seconds. The process does not exit for it.
 - The service starts without the broker and tries to connect until it succeeds. Until then it serves the read
-  routes and resolves captures, and `/health/ready` is 503.
+  routes, and `/health/ready` is 503.
 - A consumer whose durable is missing or differs from its specification stays down, and starts when Edge
   corrects the durable. The service never creates or changes a durable.
 - The relay of the crate publishes the outbox with `keep_published: None`. The deletion that the crate offers
@@ -84,6 +82,5 @@ The relay, the consumers, the inbox, the supervision and the readiness come from
   (`RATATOSKR__LIMITS__SHUTDOWN_TIMEOUT_MS`, default 10000), closes the database pool, flushes telemetry and
   exits 0. A second signal does not extend the window.
 - The listeners and the tasks share the window. A task or a request that does not finish in it is aborted, and
-  the process exits 1. The broker delivers an unfinished message again, and the resolver claims an unfinished
-  capture again after its lease of 120 seconds.
+  the process exits 1. The broker delivers an unfinished message again.
 - A listener that stops before a shutdown ends the process with exit code 1.

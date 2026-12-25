@@ -38,10 +38,9 @@ fn the_unit_runs_the_binary_with_the_shipped_configuration() {
         values(&unit, "ExecStartPre"),
         [binary.as_str(), "check-config"]
     );
-    assert_eq!(
-        values(&unit, "ReadWritePaths"),
-        values(&example, "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT"),
-        "the service writes only its raw evidence"
+    assert!(
+        values(&unit, "ReadWritePaths").is_empty(),
+        "the service writes no file"
     );
     assert_eq!(
         values(&unit, "ReadOnlyPaths"),
@@ -54,10 +53,10 @@ fn the_unit_runs_the_binary_with_the_shipped_configuration() {
 #[test]
 fn systemd_waits_longer_than_the_service_drains() {
     let unit = deploy_file("ratatoskr-threads.service");
-    let config = ratatoskr_threads_archive::Config::from_environment([
-        ("RATATOSKR__BUS__URL", "nats://127.0.0.1:4222"),
-        ("RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT", "/tmp"),
-    ])
+    let config = ratatoskr_threads_archive::Config::from_environment([(
+        "RATATOSKR__BUS__URL",
+        "nats://127.0.0.1:4222",
+    )])
     .expect("the defaults are valid");
     let bound: u64 = values(&unit, "TimeoutStopSec")
         .concat()

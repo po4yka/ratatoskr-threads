@@ -11,7 +11,6 @@ repository.workspace = true
 aes-gcm.workspace = true
 async-nats.workspace = true
 chrono.workspace = true
-futures-util.workspace = true
 getrandom.workspace = true
 oem_cp.workspace = true
 metrics.workspace = true
@@ -22,8 +21,6 @@ ratatoskr-identifiers.workspace = true
 ratatoskr-operation-contracts.workspace = true
 ratatoskr-service-runtime.workspace = true
 ratatoskr-social-contracts.workspace = true
-reqwest.workspace = true
-rustls.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,19 +28,19 @@ sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-webpki-roots.workspace = true
 zip.workspace = true
 
 [features]
 test-support = []
 
 [dev-dependencies]
+futures-util.workspace = true
 nkeys.workspace = true
 ratatoskr-threads-archive = { path = ".", features = ["test-support"] }
+tokio-util.workspace = true
 
 [lints]
 workspace = true

@@ -20,7 +20,7 @@ use async_nats::jetstream;
 mod ports;
 
 use ports::free_port;
-use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url, raw_object_root};
+use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url};
 use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ratatoskr-threads-archive");
@@ -166,10 +166,6 @@ fn spawn_service(broker: &PrivateBroker, test: &TestDatabase, port: u16) -> Chil
             format!("{HOST}:{}", free_port()),
         )
         .env("RATATOSKR__BUS__URL", broker.url())
-        .env(
-            "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT",
-            raw_object_root(),
-        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
