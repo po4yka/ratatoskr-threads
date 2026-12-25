@@ -1,39 +1,48 @@
 //! Capability-model contract: what the matrix answers for each acquisition
 //! mode, that authority ceilings hold, that local constants align with the
-//! published social-contract grammars plus the documented Telegram extension,
+//! published social-contract grammars,
 //! and that upstream availability never touches local preservation.
 //!
-//! The contract vocabularies pinned here are copied from
-//! `ratatoskr-contracts` `crates/social-contracts/src/vocabulary.rs` at
-//! revision `fb88f94` (2026-08-25), recorded in `docs/CAPABILITY_MATRIX.md`.
+//! The contract vocabularies here are copied from `ratatoskr-contracts`
+//! `crates/social-contracts/src/vocabulary.rs` at the revision that `Cargo.toml` pins.
 
+use ratatoskr_social_contracts as contracts;
 use ratatoskr_threads_archive::capability::{
     AcquisitionMode, NativeSavedSupport, PreservationState, SavedAuthority, SupportStatus,
     UpstreamAvailability, retention_after_observation,
 };
 
-/// The `AcquisitionMethod` vocabulary of `ratatoskr-social-contracts@fb88f94`.
-const CONTRACT_ACQUISITION_METHODS: [&str; 7] = [
+/// The `AcquisitionMethod` vocabulary of `ratatoskr-social-contracts`.
+const CONTRACT_ACQUISITION_METHODS: [&str; 6] = [
     "official_api",
     "share_extension",
     "browser_extension",
     "sent_link",
     "public_resolution",
     "data_export",
-    "legacy_import",
 ];
 
-/// The `SavedAuthority` vocabulary of `ratatoskr-social-contracts@fb88f94`.
-const CONTRACT_SAVED_AUTHORITIES: [&str; 4] = [
+/// The `SavedAuthority` vocabulary of `ratatoskr-social-contracts`.
+const CONTRACT_SAVED_AUTHORITIES: [&str; 3] = [
     "explicit_user_capture",
     "export_observation",
     "authoritative_platform_state",
-    "legacy_observation",
 ];
 
-/// The single documented Threads extension of the contract method grammar:
-/// Telegram is a first-class capture client lane in this bounded context.
-const LOCAL_EXTENSION_METHODS: [&str; 1] = ["telegram_capture"];
+/// The copies above can go stale, so every local value is read with the types of the pinned crate.
+#[test]
+fn the_pinned_contract_reads_every_local_value() {
+    for mode in AcquisitionMode::ALL {
+        let capability = mode.capability();
+        for method in capability.wire_methods() {
+            let read = serde_json::from_value::<contracts::AcquisitionMethod>((*method).into());
+            assert!(read.is_ok(), "{method}: {read:?}");
+        }
+        let authority = capability.authority_ceiling.wire_value();
+        let read = serde_json::from_value::<contracts::SavedAuthority>(authority.into());
+        assert!(read.is_ok(), "{authority}: {read:?}");
+    }
+}
 
 /// The documented matrix row for one mode: wire methods plus authority ceiling.
 #[derive(Debug)]
@@ -43,23 +52,16 @@ struct Expected {
     ceiling: SavedAuthority,
 }
 
-fn documented_matrix() -> [Expected; 5] {
-    use AcquisitionMode::{
-        DataExport, ExplicitCapture, LegacyImport, OwnAccountSync, PublicResolution,
-    };
+fn documented_matrix() -> [Expected; 4] {
+    use AcquisitionMode::{DataExport, ExplicitCapture, OwnAccountSync, PublicResolution};
     use SavedAuthority::{
         AuthoritativePlatformState as Authoritative, ExplicitUserCapture as Explicit,
-        ExportObservation as Export, LegacyObservation as Legacy,
+        ExportObservation as Export,
     };
     [
         Expected {
             mode: ExplicitCapture,
-            wire_methods: &[
-                "share_extension",
-                "browser_extension",
-                "sent_link",
-                "telegram_capture",
-            ],
+            wire_methods: &["share_extension", "browser_extension", "sent_link"],
             ceiling: Explicit,
         },
         Expected {
@@ -76,11 +78,6 @@ fn documented_matrix() -> [Expected; 5] {
             mode: DataExport,
             wire_methods: &["data_export"],
             ceiling: Export,
-        },
-        Expected {
-            mode: LegacyImport,
-            wire_methods: &["legacy_import"],
-            ceiling: Legacy,
         },
     ]
 }
@@ -108,7 +105,7 @@ fn each_mode_resolves_to_its_documented_capability() {
     seen.sort_unstable();
     assert_eq!(
         inventory, seen,
-        "the mode inventory is exactly the five documented modes"
+        "the mode inventory is exactly the four documented modes"
     );
 }
 
@@ -119,30 +116,6 @@ fn only_implemented_lanes_claim_support() {
         SupportStatus::NotSupported,
         "nobody asks the provider about a captured post"
     );
-    for mode in AcquisitionMode::ALL {
-        let status = mode.capability().status;
-        if mode == AcquisitionMode::PublicResolution {
-            continue;
-        }
-        if matches!(
-            mode,
-            AcquisitionMode::ExplicitCapture
-                | AcquisitionMode::OwnAccountSync
-                | AcquisitionMode::DataExport
-        ) {
-            assert_eq!(
-                status,
-                SupportStatus::Supported,
-                "implemented lanes must report support"
-            );
-        } else {
-            assert_eq!(
-                status,
-                SupportStatus::Planned,
-                "{mode:?} must not claim support before its plan item lands"
-            );
-        }
-    }
     let supported = AcquisitionMode::ALL
         .iter()
         .filter(|mode| mode.capability().status == SupportStatus::Supported)
@@ -190,7 +163,7 @@ fn only_own_account_sync_reaches_authoritative_platform_state() {
 }
 
 #[test]
-fn local_method_set_equals_contract_vocabulary_plus_the_telegram_extension() {
+fn local_method_set_equals_the_contract_vocabulary() {
     let mut owned: Vec<(&str, usize)> = Vec::new();
     for mode in AcquisitionMode::ALL {
         for method in mode.capability().wire_methods() {
@@ -205,12 +178,11 @@ fn local_method_set_equals_contract_vocabulary_plus_the_telegram_extension() {
     local.sort_unstable();
 
     let mut expected = CONTRACT_ACQUISITION_METHODS.to_vec();
-    expected.extend_from_slice(&LOCAL_EXTENSION_METHODS);
     expected.sort_unstable();
 
     assert_eq!(
         local, expected,
-        "the local method set must be exactly the contract vocabulary plus telegram_capture"
+        "the local method set must be exactly the contract vocabulary"
     );
     for (name, count) in owned {
         assert_eq!(

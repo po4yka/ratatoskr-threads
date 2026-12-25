@@ -7,11 +7,10 @@ table with the reasons is in [`CAPABILITY_MATRIX.md`](../CAPABILITY_MATRIX.md).
 
 | Mode | Status | Wire methods | Authority ceiling |
 |---|---|---|---|
-| `ExplicitCapture` | `Supported` | `share_extension`, `browser_extension`, `sent_link`, `telegram_capture` | `explicit_user_capture` |
+| `ExplicitCapture` | `Supported` | `share_extension`, `browser_extension`, `sent_link` | `explicit_user_capture` |
 | `PublicResolution` | `NotSupported` | `public_resolution` | `explicit_user_capture` |
 | `OwnAccountSync` | `Supported` | `official_api` | `authoritative_platform_state` |
 | `DataExport` | `Supported` | `data_export` | `export_observation` |
-| `LegacyImport` | `Planned` | `legacy_import` | `legacy_observation` |
 
 - `Supported` speaks of the code. The product offers `ExplicitCapture`,
   `OwnAccountSync` for the [own posts](own-account-sync.md) of a user whose account an operator connected, and
@@ -19,9 +18,7 @@ table with the reasons is in [`CAPABILITY_MATRIX.md`](../CAPABILITY_MATRIX.md).
   configured.
 - `PublicResolution` stays in the table because the contract has its method. The owner decided that a capture
   asks the provider nothing, so no lane uses it.
-- These five modes are the complete set. A lookup answers for each one with `Supported`, `Planned` or
-  `NotSupported`.
-- A mode stays `Planned` until its lane exists, and a reviewed test changes with the status.
+- These four modes are the complete set. A lookup answers for each one with `Supported` or `NotSupported`.
 - No lookup or conversion raises a record above the ceiling of its mode.
 
 ## Native Saved list
@@ -33,8 +30,7 @@ list. No mode can claim that an explicit capture proves native Saved membership.
 
 - The saved-authority values equal the `SavedAuthority` values of `ratatoskr-social-contracts` at the pinned
   revision.
-- The acquisition methods contain each `AcquisitionMethod` of that crate once, plus the one Threads extension
-  `telegram_capture`. Exactly one mode produces each method.
+- The acquisition methods equal the `AcquisitionMethod` values of that crate. Exactly one mode has each method.
 
 ## Upstream status and preservation
 

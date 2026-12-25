@@ -39,8 +39,6 @@ Current behaviour: [`official-oauth`](specs/official-oauth.md) and
   owner or write it to a log, a metric or an error.
 - Keep the capture record when the provider content becomes unavailable later, subject to the retention policy.
 - Keep the provider's publication time apart from `captured_at`, which is the local capture time.
-- `telegram_capture` is a local acquisition method that the shared contract does not have. Do not
-  relabel it in a published fact.
 
 Current behaviour: [`explicit-capture-intake`](specs/explicit-capture-intake.md)
 and [`permalink-canonicalization`](specs/permalink-canonicalization.md).

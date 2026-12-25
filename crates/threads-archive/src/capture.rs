@@ -38,7 +38,6 @@ fn ensure_paired(
         ),
         CaptureMethod::BrowserExtension => client_source == ClientSource::BrowserExtension,
         CaptureMethod::SentLink => client_source == ClientSource::SentLink,
-        CaptureMethod::TelegramCapture => client_source == ClientSource::Telegram,
     };
     if paired {
         Ok(())
@@ -67,7 +66,6 @@ fn parse_capture_method(value: &str) -> Option<CaptureMethod> {
         "share_extension" => Some(CaptureMethod::ShareExtension),
         "browser_extension" => Some(CaptureMethod::BrowserExtension),
         "sent_link" => Some(CaptureMethod::SentLink),
-        "telegram_capture" => Some(CaptureMethod::TelegramCapture),
         _ => None,
     }
 }
@@ -78,7 +76,6 @@ fn parse_client_source(value: &str) -> Option<ClientSource> {
         "android_share_target" => Some(ClientSource::AndroidShareTarget),
         "browser_extension" => Some(ClientSource::BrowserExtension),
         "sent_link" => Some(ClientSource::SentLink),
-        "telegram" => Some(ClientSource::Telegram),
         _ => None,
     }
 }
@@ -96,7 +93,7 @@ fn vocabulary_error(column: &'static str, value: &str) -> CaptureError {
 
 /// How an explicit capture reached this service.
 ///
-/// The inventory is closed to the four wire methods the capability matrix
+/// The inventory is closed to the three wire methods the capability matrix
 /// assigns to explicit capture; every value equals the `threads_archive`
 /// CHECK vocabulary for the acquisition-method columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,8 +104,6 @@ pub enum CaptureMethod {
     BrowserExtension,
     /// The user sent the link itself, and Platform routed it by its address.
     SentLink,
-    /// The user pushed the post through Telegram.
-    TelegramCapture,
 }
 
 impl CaptureMethod {
@@ -120,7 +115,6 @@ impl CaptureMethod {
             Self::ShareExtension => "share_extension",
             Self::BrowserExtension => "browser_extension",
             Self::SentLink => "sent_link",
-            Self::TelegramCapture => "telegram_capture",
         }
     }
 }
@@ -139,8 +133,6 @@ pub enum ClientSource {
     BrowserExtension,
     /// Platform, for a link that the user sent. The command does not say through which channel.
     SentLink,
-    /// Telegram.
-    Telegram,
 }
 
 impl ClientSource {
@@ -153,7 +145,6 @@ impl ClientSource {
             Self::AndroidShareTarget => "android_share_target",
             Self::BrowserExtension => "browser_extension",
             Self::SentLink => "sent_link",
-            Self::Telegram => "telegram",
         }
     }
 }
@@ -167,8 +158,7 @@ pub enum CaptureError {
     #[error(
         "the pairing rule requires share_extension with ios_share_extension or \
          android_share_target, browser_extension with browser_extension, \
-         sent_link with sent_link, and \
-         telegram_capture with telegram; got {acquisition_method:?} with {client_source:?}"
+         and sent_link with sent_link; got {acquisition_method:?} with {client_source:?}"
     )]
     PairingMismatch {
         /// The requested acquisition method.

@@ -171,11 +171,10 @@ create table threads_archive.posts (
     constraint posts_acquisition_method_check
         check (acquisition_method in
             ('official_api', 'share_extension', 'browser_extension', 'sent_link',
-             'telegram_capture', 'public_resolution', 'data_export', 'legacy_import')),
+             'public_resolution', 'data_export')),
     constraint posts_saved_authority_check
         check (saved_authority in
-            ('explicit_user_capture', 'export_observation', 'authoritative_platform_state',
-             'legacy_observation')),
+            ('explicit_user_capture', 'export_observation', 'authoritative_platform_state')),
     constraint posts_upstream_status_check
         check (upstream_status in
             ('active', 'deleted', 'private_or_inaccessible', 'author_unavailable',
@@ -202,15 +201,13 @@ comment on table threads_archive.post_revisions is
 
 comment on constraint posts_acquisition_method_check on threads_archive.posts is
     'How this record was obtained. Closed vocabulary; never silently upgraded. The values equal '
-    'the published social-contract grammar plus telegram_capture, the documented Threads '
-    'capture-client lane.';
+    'the published social-contract grammar value for value.';
 comment on constraint posts_saved_authority_check on threads_archive.posts is
     'What the acquisition proves about saved state, equal to the published social-contract '
     'grammar value for value: records of a capture may never exceed '
     'explicit_user_capture; official_api own-account records may carry '
-    'authoritative_platform_state; exports prove export_observation; monolith migrations prove '
-    'legacy_observation. Threads exposes no native Saved surface, so no value asserts '
-    'membership in one.';
+    'authoritative_platform_state; exports prove export_observation. Threads '
+    'exposes no native Saved surface, so no value asserts membership in one.';
 
 -- ---------------------------------------------------------------------------------------------
 -- captures
@@ -241,15 +238,13 @@ create table threads_archive.captures (
     constraint captures_acquisition_method_check
         check (acquisition_method in
             ('official_api', 'share_extension', 'browser_extension', 'sent_link',
-             'telegram_capture', 'public_resolution', 'data_export', 'legacy_import')),
+             'public_resolution', 'data_export')),
     constraint captures_saved_authority_check
         check (saved_authority in
-            ('explicit_user_capture', 'export_observation', 'authoritative_platform_state',
-             'legacy_observation')),
+            ('explicit_user_capture', 'export_observation', 'authoritative_platform_state')),
     constraint captures_client_source_check
         check (client_source in
-            ('ios_share_extension', 'android_share_target', 'browser_extension', 'sent_link',
-             'telegram')),
+            ('ios_share_extension', 'android_share_target', 'browser_extension', 'sent_link')),
     constraint captures_only_the_extension_gives_a_text_check
         check (post_text is null or acquisition_method = 'browser_extension')
 );
@@ -279,8 +274,7 @@ create index captures_owner_text_idx
 
 comment on constraint captures_acquisition_method_check on threads_archive.captures is
     'How the capture reached this service. Closed vocabulary; enforced by the database. The '
-    'values equal the published social-contract grammar plus telegram_capture, the documented '
-    'Threads capture-client lane.';
+    'values equal the published social-contract grammar value for value.';
 comment on constraint captures_saved_authority_check on threads_archive.captures is
     'The authority the capture proves, equal to the published social-contract grammar value for '
     'value. ExplicitUserCapture is the honest ceiling for a share; no value here may claim '

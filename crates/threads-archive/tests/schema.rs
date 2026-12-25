@@ -51,22 +51,19 @@ const INSERT_POST: &str = "insert into threads_archive.posts \
      (post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
      values ($1, $2, 'post', $3, $4, 'active')";
 
-const ACQUISITIONS: [&str; 8] = [
+const ACQUISITIONS: [&str; 6] = [
     "official_api",
     "share_extension",
     "browser_extension",
     "sent_link",
-    "telegram_capture",
     "public_resolution",
     "data_export",
-    "legacy_import",
 ];
 
-const AUTHORITIES: [&str; 4] = [
+const AUTHORITIES: [&str; 3] = [
     "explicit_user_capture",
     "export_observation",
     "authoritative_platform_state",
-    "legacy_observation",
 ];
 
 #[expect(
@@ -191,6 +188,30 @@ async fn unknown_acquisition_method_is_refused_by_named_check() {
         "the named CHECK constraint must reject it: {error}"
     );
 
+    test.cleanup().await.expect("cleanup must drop");
+}
+
+/// The tables accept the values of the contract and no others.
+#[tokio::test]
+async fn the_provenance_checks_hold_exactly_the_contract_values() {
+    let test = TestDatabase::create().await.expect("a fresh test database");
+    for (check, values) in [
+        ("captures_acquisition_method_check", &ACQUISITIONS[..]),
+        ("posts_acquisition_method_check", &ACQUISITIONS[..]),
+        ("captures_saved_authority_check", &AUTHORITIES[..]),
+        ("posts_saved_authority_check", &AUTHORITIES[..]),
+    ] {
+        let definition: String = sqlx::query_scalar(
+            "select pg_get_constraintdef(oid) from pg_constraint where conname = $1",
+        )
+        .bind(check)
+        .fetch_one(test.database.pool())
+        .await
+        .expect("the named check exists");
+        // The text between two quotation marks is a value.
+        let stored: Vec<&str> = definition.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(stored, values, "{check}");
+    }
     test.cleanup().await.expect("cleanup must drop");
 }
 
@@ -364,7 +385,7 @@ async fn public_resolution_is_accepted_on_provenance_tables() {
         .bind("https://www.threads.net/@example/post/example")
         .bind("public_resolution")
         .bind("explicit_user_capture")
-        .bind("telegram")
+        .bind("browser_extension")
         .execute(pool)
         .await;
     assert!(

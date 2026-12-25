@@ -2,7 +2,7 @@
 
 Status: authoritative for this repository. Records what `ratatoskr-threads` can acquire from Threads, what each acquisition mode is allowed to prove about saved state, and how the model aligns with the published social contracts.
 
-Threads' API surface is limited and evolving, and the monolith captured Threads permalinks without a capability model, so gaps were silent: records existed whose provenance nobody could explain, and absence was indistinguishable from deletion. This matrix exists so that cannot recur. The executable form of everything below lives in `crates/threads-archive/src/capability.rs` and its tests; the behavior contract lives in [`specs/capability-model.md`](specs/capability-model.md).
+Threads' API surface is limited and evolving. Without a capability model its gaps are silent: nobody can explain the provenance of a record, and absence looks like deletion. This matrix exists to prevent that. The executable form of everything below lives in `crates/threads-archive/src/capability.rs` and its tests; the behavior contract lives in [`specs/capability-model.md`](specs/capability-model.md).
 
 ## The matrix
 
@@ -15,16 +15,14 @@ stays only because the contract has its method.
 Own-account synchronization asks for `threads_basic` alone, which covers the own posts. Replies need
 another permission and are not read. It never takes a listing for proof of a deletion or of native Saved
 state. Data Export reads the list of saved posts in an archive that the user uploads. The list says what was saved
-when the export was made, and nothing about native Saved state now. Legacy import remains
-unavailable until its implementation item flips it with a reviewed test change.
+when the export was made, and nothing about native Saved state now.
 
 | Mode | Status | Wire acquisition methods | Authority ceiling |
 |---|---|---|---|
-| `ExplicitCapture` | Supported | `share_extension`, `browser_extension`, `sent_link`, `telegram_capture` | `explicit_user_capture` |
+| `ExplicitCapture` | Supported | `share_extension`, `browser_extension`, `sent_link` | `explicit_user_capture` |
 | `PublicResolution` | NotSupported | `public_resolution` | `explicit_user_capture` |
 | `OwnAccountSync` | Supported | `official_api` | `authoritative_platform_state` |
 | `DataExport` | Supported | `data_export` | `export_observation` |
-| `LegacyImport` | Planned | `legacy_import` | `legacy_observation` |
 
 ## Stated non-capabilities
 
@@ -41,7 +39,6 @@ The authority ceiling is data on the mode, not caller discipline:
 - `ExplicitCapture` and `PublicResolution` may never exceed `explicit_user_capture`. A text that the browser of the user showed proves the content at that time; it does not observe the native saved state.
 - `OwnAccountSync` may reach `authoritative_platform_state`, but only for the connected user's own posts that the official API lists. A connected account never widens the authority of captures about other accounts' content.
 - `DataExport` may never exceed `export_observation`: exports show past state without live authority.
-- `LegacyImport` may never exceed `legacy_observation`: migrated records are worth exactly what the monolith proved.
 
 Nothing in the module offers a conversion that raises authority above a mode's ceiling. Downstream events preserve these values unchanged (`ratatoskr-knowledge` and clients must be able to trust the label).
 
@@ -68,18 +65,14 @@ Published social contracts are consumed directly from the exact revision that `C
 
 | Contract concept | Local counterpart | Verdict |
 |---|---|---|
-| `AcquisitionMethod` (7 closed variants) | one wire method per variant, owned by exactly one `AcquisitionMode`; plus `telegram_capture` | aligned + documented extension |
-| `SavedAuthority` (4 closed variants) | `SavedAuthority` mirror; reachable set equals the vocabulary via mode ceilings; schema CHECKs accept exactly these four | aligned, exhaustive |
+| `AcquisitionMethod` (6 closed variants) | one wire method per variant, owned by exactly one `AcquisitionMode`; schema CHECKs accept exactly these six | aligned, exhaustive |
+| `SavedAuthority` (3 closed variants) | `SavedAuthority` mirror; reachable set equals the vocabulary via mode ceilings; schema CHECKs accept exactly these three | aligned, exhaustive |
 | `SocialRelation`, `SocialRelationKind` | none | no lane observes relations, so a fact has none |
 | `UpstreamAvailability` (`available`, `unavailable`, `deleted_upstream`) | `available` when a text of the browser, the official API or an export shows the post; `unavailable` for a link without a text | aligned; `unavailable` means not shown to us, and `deleted_upstream` is never sent |
 | `CaptureCompleteness` (`complete`, `partial`) | a fact without a text is `partial` with the warning `social.source.text_not_available`, which is every link that the archive knows no text for; a fact with a text is `complete` | aligned |
 | `SocialFolderMembership` | not applicable | Threads exposes no provider-native saved-folder membership through a supported surface |
 
-Gaps found and their disposition:
-
-1. The local acquisition grammar extends the contract grammar with `telegram_capture` — Telegram is a first-class explicit-capture client lane named in AGENTS.md, so dropping or misfiling it would be dishonest. Disposition: propose `TelegramCapture` upstream to `ratatoskr-contracts`, or map it explicitly at event publication (plan item 5); until then the extension stays recorded here and every contract variant remains produced locally by exactly one mode.
-2. The contract's three-value `UpstreamAvailability` cannot express a never-observed local `unknown`. A link without a text is published as `unavailable`, the one value that does not claim that the post can be read or was deleted.
-3. `telegram_capture` remains a local explicit-capture lane absent from the current closed published `AcquisitionMethod` vocabulary. It is not silently relabeled in a social fact; publication for that lane requires an additive contract decision.
+One gap remains. The contract's three-value `UpstreamAvailability` cannot express a never-observed local `unknown`. A link without a text is published as `unavailable`, the one value that does not claim that the post can be read or was deleted.
 
 ## Item 9 capability limits
 

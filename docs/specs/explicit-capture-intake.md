@@ -21,7 +21,6 @@ extension.
 | `share_extension` | `ios_share_extension` or `android_share_target` |
 | `browser_extension` | `browser_extension` |
 | `sent_link` | `sent_link` |
-| `telegram_capture` | `telegram` |
 
 - Platform sends a capture command with one of two methods: `browser_extension` for the browser extension, and
   `sent_link` for a link that the user sent. The command does not say through which channel the link came, so

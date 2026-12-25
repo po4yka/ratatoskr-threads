@@ -104,16 +104,13 @@ acquisition:
   ShareExtension
   BrowserExtension
   SentLink
-  TelegramCapture
   PublicResolution
   DataExport
-  LegacyImport
 
 saved_authority:
   ExplicitUserCapture
   ExportObservation
   AuthoritativePlatformState
-  LegacyObservation
 ```
 
 `AuthoritativePlatformState` covers only the own posts of the connected account. It says nothing about native Saved state unless a future supported API explicitly exposes that state, and it is not inferred from a capture URL or export category name.
@@ -576,20 +573,7 @@ Dependencies:
 
 No Chromium, provider browser profile, Git CLI, or direct Knowledge database access is required.
 
-## 24. Migration architecture
-
-Legacy Threads captures are imported with explicit non-authoritative provenance.
-
-1. Preserve original URL, time, note, files, and raw metadata.
-2. Normalize recognized URL forms.
-3. Take a text only from the retained legacy record.
-4. Keep captures without a text as valid archive records.
-5. Deduplicate provider posts while retaining capture intents.
-6. Build relation graphs and SocialSource projections.
-7. Reindex through Knowledge.
-8. Never reinterpret legacy capture as native Saved state.
-
-## 25. Architectural invariants
+## 24. Architectural invariants
 
 1. Official account and explicit capture are separate lanes.
 2. A capture proves a Ratatoskr save, not native Threads Saved membership.
@@ -607,7 +591,7 @@ Legacy Threads captures are imported with explicit non-authoritative provenance.
 14. Analysis is delegated to Knowledge.
 15. Delivery is at-least-once and handlers are idempotent.
 
-## 26. Evolution
+## 25. Evolution
 
 Initial milestones:
 
@@ -620,11 +604,10 @@ Initial milestones:
 7. Completeness reports and unknown-record preservation.
 8. Optional publishing behind separate write consent.
 9. Rate-limit budgets and runbooks.
-10. Legacy capture migration.
 
 Changes to acquisition authority, provider-session policy, post-relation semantics, or private-content handling require ADRs and coordinated workspace changesets.
 
-## 27. Item 9 lifecycle architecture
+## 26. Item 9 lifecycle architecture
 
 A blob is removed only after every `raw_objects` and `export_runs` reference is absent. SQL commits pending deletion work before filesystem I/O.
 

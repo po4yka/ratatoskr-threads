@@ -6,8 +6,8 @@
 - **Post:** provider content node.
 - **Relation:** reply-to, thread-root, quote, repost, or other documented edge.
 - **Capture:** explicit local save request with canonical permalink, context and, from the browser extension, the text of the post; the submitted URL text is preserved beside the canonical form.
-- **Acquisition method:** how a source arrived — official API, an explicit capture lane (mobile share target, browser extension, Telegram), Data Export, or legacy import. The contract also has public resolution, which no lane uses.
-- **Saved authority:** explicit user capture, export observation, authoritative platform state, or legacy observation.
+- **Acquisition method:** how a source arrived — official API, an explicit capture lane (mobile share target, browser extension, sent link), or Data Export. The contract also has public resolution, which no lane uses.
+- **Saved authority:** explicit user capture, export observation, or authoritative platform state.
 - **Availability:** what the evidence shows about the post. A link without a text shows nothing.
 - **Export snapshot:** immutable archive and parser/completeness report.
 
