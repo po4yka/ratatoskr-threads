@@ -423,16 +423,31 @@ impl BrokerProxy {
 
 /// Polls readiness until it answers `status`, and returns the last body.
 async fn wait_for_readiness(child: &mut Child, port: u16, status: u16, limit: Duration) -> String {
+    wait_for_check(child, port, status, "", limit).await
+}
+
+/// Polls readiness until it answers `status` with `check` in its body. The checks change one after
+/// the other, so the first answer with that status can still be without it.
+async fn wait_for_check(
+    child: &mut Child,
+    port: u16,
+    status: u16,
+    check: &str,
+    limit: Duration,
+) -> String {
     let deadline = Instant::now() + limit;
     loop {
         assert_running(child, port);
         let answer = http_get(port, "/health/ready");
-        if let Some((_, body)) = answer.as_ref().filter(|(seen, _)| *seen == status) {
+        if let Some((_, body)) = answer
+            .as_ref()
+            .filter(|(seen, body)| *seen == status && body.contains(check))
+        {
             return body.clone();
         }
         assert!(
             Instant::now() < deadline,
-            "readiness did not become {status}: {answer:?}"
+            "readiness did not become {status} with {check:?}: {answer:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -450,13 +465,9 @@ async fn a_lost_bus_withdraws_readiness_and_the_process_recovers_when_it_returns
     wait_for_readiness(&mut child, admin, 200, READY_TIMEOUT).await;
 
     proxy.kill().await;
-    let body = wait_for_readiness(&mut child, admin, 503, BUS_LOSS_TIMEOUT).await;
-    assert!(
-        body.contains(
-            "{\"name\":\"threads_browser_capture\",\"state\":\"fail\",\"reason\":\"restarting\"}"
-        ),
-        "the stopped consumer names itself: {body}"
-    );
+    // The stopped consumer names itself.
+    let stopped = r#"{"name":"threads_browser_capture","state":"fail","reason":"restarting"}"#;
+    wait_for_check(&mut child, admin, 503, stopped, BUS_LOSS_TIMEOUT).await;
     let (status, _) = http_get(api, "/v1/threads/posts").expect("the read routes still answer");
     assert_eq!(status, 401, "a lost bus does not end the product listener");
 
