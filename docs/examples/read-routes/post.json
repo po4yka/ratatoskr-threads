@@ -4,20 +4,15 @@
     "method": "data_export",
     "saved_authority": "export_observation"
   },
-  "author": "author",
+  "author": null,
   "availability": {
     "observed_at": null,
     "state": "unknown"
   },
   "collected_at": "2026-08-17T05:30:00Z",
   "media": [],
-  "permalink": "https://www.threads.net/@author/post/Example2",
-  "relations": [
-    {
-      "relation_kind": "reply",
-      "target_post_id": "Example0"
-    }
-  ],
-  "source_id": "4b83aedb-b22e-53ce-8d85-e799accf8a15",
+  "permalink": "https://www.threads.net/t/Example2",
+  "relations": [],
+  "source_id": "3a28d596-42b6-5c6d-9ab7-d4cccbb9bc2d",
   "text": "A short reply about composition"
 }

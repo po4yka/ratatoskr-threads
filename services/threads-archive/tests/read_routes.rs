@@ -11,7 +11,6 @@
 )]
 
 use std::collections::BTreeSet;
-use std::io::{Cursor, Write as _};
 use std::path::PathBuf;
 
 use axum::body::Body;
@@ -20,16 +19,18 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use http_body_util::BodyExt as _;
 use ratatoskr_error_contracts::ErrorEnvelope;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
 use ratatoskr_threads_archive::Database;
 use ratatoskr_threads_archive::browser_capture_command::{BrowserCaptureCommand, Intake};
 use ratatoskr_threads_archive::browser_capture_inbox::accept;
-use ratatoskr_threads_archive::data_export::{DataExportStore, ExportReceipt, ReceiptOutcome};
+use ratatoskr_threads_archive::data_export::{DataExports, Delivery};
 use ratatoskr_threads_archive::privacy_deletion::{DeletionRequest, DeletionStore, DeletionTarget};
 use ratatoskr_threads_archive::raw_objects::RawObjectStore;
 use ratatoskr_threads_archive::test_support::TestDatabase;
+use ratatoskr_threads_archive::test_support::export_fixture::{self, saved_post};
 use ratatoskr_threads_archive_service::product_router;
 
 const OWNER: Uuid = Uuid::from_u128(0x018f_1a2b_3c4d_7e6f_8a9b_0c1d_2e3f_4a5b);
@@ -62,10 +63,6 @@ impl Archive {
 
     fn database(&self) -> &Database {
         &self.test.database
-    }
-
-    fn raw(&self) -> RawObjectStore {
-        RawObjectStore::new(&self.raw_root)
     }
 
     /// Delivers the command that Platform sends for a browser capture without a text.
@@ -121,24 +118,38 @@ impl Archive {
         capture_id
     }
 
-    async fn receive(&self, owner: Uuid, archive: &[u8]) -> ExportReceipt {
-        match DataExportStore::new(self.database(), self.raw())
-            .receive(owner, archive)
+    fn exports(&self) -> DataExports {
+        DataExports::new(self.database().clone(), RawObjectStore::new(&self.raw_root))
+    }
+
+    async fn receive(&self, owner: Uuid, archive: &[u8]) -> Uuid {
+        let delivery = Delivery {
+            owner,
+            operation_id: Uuid::now_v7(),
+            sha256: Sha256::digest(archive).into(),
+            byte_size: archive.len() as u64,
+        };
+        self.exports()
+            .receive(&delivery, &mut &*archive)
             .await
             .expect("the archive is received")
-        {
-            ReceiptOutcome::Created(receipt) => receipt,
-            ReceiptOutcome::Replayed(_) => panic!("the archive is not new"),
-        }
+    }
+
+    /// Imports every archive that waits, and publishes the first portion of each owner.
+    async fn import_waiting(&self) {
+        let exports = self.exports();
+        while exports.import_next().await.expect("an import").is_some() {}
+        sqlx::query("update threads_archive.export_runs set next_portion_at = now()")
+            .execute(self.database().pool())
+            .await
+            .expect("the portion is due");
+        while exports.publish_next().await.expect("a portion").is_some() {}
     }
 
     async fn import(&self, owner: Uuid, archive: &[u8]) -> Uuid {
-        let receipt = self.receive(owner, archive).await;
-        DataExportStore::new(self.database(), self.raw())
-            .import(&receipt)
-            .await
-            .expect("the archive imports");
-        receipt.run_id
+        let run_id = self.receive(owner, archive).await;
+        self.import_waiting().await;
+        run_id
     }
 
     async fn drop(self) {
@@ -147,33 +158,17 @@ impl Archive {
     }
 }
 
-fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, bytes) in entries {
-        writer
-            .start_file(*name, zip::write::SimpleFileOptions::default())
-            .expect("an entry starts");
-        writer.write_all(bytes).expect("an entry writes");
-    }
-    writer.finish().expect("the archive ends").into_inner()
-}
-
-/// A Data Export with one post for each `(code, text)`, and the given relations.
-fn export(posts: &[(&str, Option<&str>)], relations: &Value) -> Vec<u8> {
+/// A Data Export with one post for each `(code, text)`. Its time is after every capture.
+fn export(posts: &[(&str, Option<&str>)]) -> Vec<u8> {
     let posts = posts
         .iter()
-        .map(|(code, text)| json!({"id": code, "permalink": link(code), "text": text}))
+        .map(|(code, text)| saved_post(code, "Caption", text.unwrap_or(""), CAPTURED_AT + 1_000))
         .collect::<Vec<_>>();
-    let manifest =
-        json!({"version": "threads-export-v1", "posts": posts, "relations": relations}).to_string();
-    zip(&[
-        ("threads_export.json", manifest.as_bytes()),
-        ("messages.json", b"{}"),
-    ])
+    export_fixture::export(&posts).expect("the archive builds")
 }
 
 async fn send(database: &Database, request: Request<Body>) -> (StatusCode, Value) {
-    let response = product_router(database.clone())
+    let response = product_router(database.clone(), None)
         .oneshot(request)
         .await
         .expect("the router answers");
@@ -205,7 +200,7 @@ async fn get_as(database: &Database, owner: Uuid, path: &str) -> (StatusCode, Va
     send(database, request).await
 }
 
-/// The one listed post whose permalink ends with `code`, read from both routes.
+/// The one listed post with this `code`, read from both routes.
 async fn post_of(database: &Database, owner: Uuid, code: &str) -> (Value, Value) {
     let (status, page) = get_as(database, owner, "/posts?limit=100").await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -213,7 +208,10 @@ async fn post_of(database: &Database, owner: Uuid, code: &str) -> (Value, Value)
         .as_array()
         .expect("items")
         .iter()
-        .filter(|item| item["permalink"] == link(code))
+        .filter(|item| {
+            let permalink = item["permalink"].as_str().expect("a permalink");
+            permalink.ends_with(&format!("/{code}"))
+        })
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(listed.len(), 1, "{code} is one item: {page}");
@@ -282,7 +280,7 @@ async fn posts_come_newest_first_with_their_own_provenance() {
     let run_id = archive
         .import(
             OWNER,
-            &export(&[("Imported1", Some("My <b>own</b> words"))], &json!([])),
+            &export(&[("Imported1", Some("My <b>own</b> words"))]),
         )
         .await;
 
@@ -301,11 +299,11 @@ async fn posts_come_newest_first_with_their_own_provenance() {
     assert!(order.is_sorted_by(|left, right| left >= right), "{order:?}");
     assert_eq!(
         links.iter().copied().collect::<BTreeSet<_>>(),
-        ["Shown1", "Link1", "Imported1"]
-            .map(link)
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>()
+        BTreeSet::from([
+            &*link("Shown1"),
+            &*link("Link1"),
+            "https://www.threads.net/t/Imported1"
+        ])
     );
 
     let (link_only, _) = post_of(database, OWNER, "Link1").await;
@@ -355,10 +353,7 @@ async fn a_captured_and_imported_post_is_one_item_with_the_id_of_its_facts() {
     let run_id = archive
         .import(
             OWNER,
-            &export(
-                &[("Both1", Some("one")), ("Both2", Some("two"))],
-                &json!([{"from": "Both1", "kind": "reply", "to": "Parent1"}]),
-            ),
+            &export(&[("Both1", Some("one")), ("Both2", Some("two"))]),
         )
         .await;
     archive
@@ -382,14 +377,9 @@ async fn a_captured_and_imported_post_is_one_item_with_the_id_of_its_facts() {
             .expect("the listed id is the published one");
         assert_eq!(fact["text"], text, "a later capture keeps the export text");
         assert_eq!(fact["completeness"], "complete");
-        let relations = fact.get("relations").cloned().unwrap_or_else(|| json!([]));
-        assert_eq!(post["relations"], relations);
+        assert_eq!(listed["permalink"], link(code), "the full address stays");
+        assert_eq!(fact["permalink"], link(code));
     }
-    let (_, post) = post_of(database, OWNER, "Both1").await;
-    assert_eq!(
-        post["relations"],
-        json!([{"relation_kind": "reply", "target_post_id": "Parent1"}])
-    );
     archive.drop().await;
 }
 
@@ -401,18 +391,12 @@ async fn an_export_of_another_user_adds_nothing_to_a_capture() {
     archive
         .import(
             OTHER,
-            &export(
-                &[("Shared1", Some("words from the export of another user"))],
-                &json!([{"from": "Shared1", "kind": "reply", "to": "Parent1"}]),
-            ),
+            &export(&[("Shared1", Some("words from the export of another user"))]),
         )
         .await;
     archive.capture(OWNER, "Shared1", 0).await;
     archive
-        .import(
-            OTHER,
-            &export(&[("Shared1", Some("newer words"))], &json!([])),
-        )
+        .import(OTHER, &export(&[("Shared1", Some("newer words"))]))
         .await;
 
     let (_, post) = post_of(database, OWNER, "Shared1").await;
@@ -439,7 +423,7 @@ async fn a_long_text_is_cut_in_the_list_and_whole_in_the_post() {
     let archive = Archive::new().await;
     let text = "ж".repeat(1_000);
     archive
-        .import(OWNER, &export(&[("Long1", Some(&text))], &json!([])))
+        .import(OWNER, &export(&[("Long1", Some(&text))]))
         .await;
     let (listed, post) = post_of(archive.database(), OWNER, "Long1").await;
     let excerpt = listed["excerpt"].as_str().expect("an excerpt");
@@ -454,10 +438,7 @@ async fn a_long_text_is_cut_in_the_list_and_whole_in_the_post() {
 async fn an_empty_export_text_is_absent() {
     let archive = Archive::new().await;
     archive
-        .import(
-            OWNER,
-            &export(&[("Empty1", Some("")), ("None1", None)], &json!([])),
-        )
+        .import(OWNER, &export(&[("Empty1", Some("")), ("None1", None)]))
         .await;
     for code in ["Empty1", "None1"] {
         let (listed, post) = post_of(archive.database(), OWNER, code).await;
@@ -482,7 +463,7 @@ async fn a_walk_visits_each_post_once_while_an_import_writes() {
             .iter()
             .map(|code| (code.as_str(), None))
             .collect::<Vec<_>>();
-        export(&posts, &json!([]))
+        export(&posts)
     };
     let mut known = codes("First", 7);
     archive.import(OWNER, &posts(&known)).await;
@@ -535,51 +516,42 @@ async fn data_exports_show_their_counts_and_their_completeness() {
         archive.capture(OWNER, code, 0).await;
     }
     let done = archive
-        .import(
-            OWNER,
-            &export(&[("Shared1", None), ("OnlyThere1", None)], &json!([])),
-        )
+        .import(OWNER, &export(&[("Shared1", None), ("OnlyThere1", None)]))
         .await;
     let waiting = archive.receive(OWNER, &[1, 2, 3]).await;
 
     assert_eq!(
         walk(database, "data-exports", "data_export_id", 1).await,
-        [waiting.run_id.to_string(), done.to_string()]
+        [waiting.to_string(), done.to_string()]
     );
     let (status, export) = get_as(database, OWNER, &format!("/data-exports/{done}")).await;
     assert_eq!(status, StatusCode::OK, "{export}");
-    assert_eq!(export["state"], "completed_with_warnings");
+    assert_eq!(export["state"], "completed");
     assert_eq!(export["failure"], Value::Null);
-    assert_eq!(export["records"], json!({"posts": 2, "processed": 3}));
+    assert_eq!(export["records"], json!({"posts": 2, "processed": 2}));
     let completeness = &export["completeness"];
     assert_eq!(completeness["matched"], 1);
     assert_eq!(completeness["export_only"], 1);
     assert_eq!(completeness["capture_only"], 1);
     assert_eq!(completeness["not_comparable"], 0);
-    assert_eq!(
-        completeness["warnings"],
-        json!(["unknown_export_sections_preserved"])
-    );
+    assert_eq!(completeness["warnings"], json!([]));
     assert!(
         completeness["disclaimer"]
             .as_str()
             .is_some_and(|text| text.contains("does not prove"))
     );
 
-    let path = format!("/data-exports/{}", waiting.run_id);
+    let path = format!("/data-exports/{waiting}");
     let (_, export) = get_as(database, OWNER, &path).await;
     assert_eq!(export["state"], "running");
     assert_eq!(export["size_bytes"], 3);
     assert_eq!(export["records"], Value::Null);
     assert_eq!(export["completeness"], Value::Null);
 
-    DataExportStore::new(database, archive.raw())
-        .import(&waiting)
-        .await
-        .expect_err("three bytes are no archive");
+    archive.import_waiting().await;
     let (_, export) = get_as(database, OWNER, &path).await;
     assert_eq!(export["state"], "failed");
-    assert_eq!(export["failure"], "invalid_zip");
+    assert_eq!(export["failure"], "damaged_archive");
     assert_eq!(export["completeness"], Value::Null);
     archive.drop().await;
 }
@@ -589,7 +561,7 @@ async fn an_object_of_another_user_answers_like_a_missing_one() {
     let archive = Archive::new().await;
     let database = archive.database();
     archive.capture(OWNER, "Mine1", 0).await;
-    let run_id = archive.receive(OWNER, &[1]).await.run_id.to_string();
+    let run_id = archive.receive(OWNER, &[1]).await.to_string();
     let source_id = walk(database, "posts", "source_id", 25).await.remove(0);
 
     for (path, id, code) in [
@@ -620,7 +592,7 @@ async fn a_deleted_capture_leaves_the_list_unless_something_else_holds_the_post(
     archive.capture(OWNER, "Twice1", 10).await;
     let exported = archive.capture(OWNER, "Exported1", 0).await;
     archive
-        .import(OWNER, &export(&[("Exported1", Some("kept"))], &json!([])))
+        .import(OWNER, &export(&[("Exported1", Some("kept"))]))
         .await;
     for capture_id in [only, shown, twice, exported] {
         let request = DeletionRequest {
@@ -784,16 +756,12 @@ fn check_example(name: &str, answer: &Value, run_id: Uuid) {
 async fn the_examples_are_what_the_handlers_answer() {
     let archive = Archive::new().await;
     let database = archive.database();
-    let receipt = archive
+    let run_id = archive
         .receive(
             OWNER,
-            &export(
-                &[("Example2", Some("A short reply about composition"))],
-                &json!([{"from": "Example2", "kind": "reply", "to": "Example0"}]),
-            ),
+            &export(&[("Example2", Some("A short reply about composition"))]),
         )
         .await;
-    let run_id = receipt.run_id;
     // The times that the clock gave are fixed, so that the examples are too.
     sqlx::query("update threads_archive.export_runs set started_at = $1")
         .bind(at(0) - Duration::hours(1))
@@ -804,10 +772,7 @@ async fn the_examples_are_what_the_handlers_answer() {
     archive
         .capture_with(OWNER, "Example1", 0, Some(words))
         .await;
-    DataExportStore::new(database, archive.raw())
-        .import(&receipt)
-        .await
-        .expect("the archive imports");
+    archive.import_waiting().await;
 
     let (_, posts) = get_as(database, OWNER, "/posts").await;
     check_example("posts.json", &posts, run_id);

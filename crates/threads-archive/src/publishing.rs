@@ -9,18 +9,19 @@ use ratatoskr_identifiers::{
 };
 use ratatoskr_social_contracts::{
     AcquisitionMethod, CaptureCompleteness, Platform, PostPermalink, PostText, RemovalReason,
-    SavedAuthority, SocialRelation, SocialRelationKind, SocialSourceCaptured, SocialSourceRemoved,
-    SocialSourceSnapshot, SocialSourceUpdated, UpstreamAvailability,
+    SavedAuthority, SocialSourceCaptured, SocialSourceRemoved, SocialSourceSnapshot,
+    SocialSourceUpdated, UpstreamAvailability,
 };
 use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::database::Database;
 use crate::library::{self, OwnerEvidence};
 use crate::outbox;
 
 const PLATFORM: &str = "threads";
-const PRODUCER: &str = "ratatoskr-threads";
+pub(crate) const PRODUCER: &str = "ratatoskr-threads";
 const IDENTITY_NAMESPACE: Uuid = Uuid::from_bytes([
     0x72, 0x61, 0x74, 0x61, 0x73, 0x6b, 0x72, 0x54, 0x68, 0x72, 0x65, 0x61, 0x64, 0x73, 0x53, 0x72,
 ]);
@@ -153,6 +154,42 @@ pub(crate) async fn publish(
     Ok(published)
 }
 
+/// Publishes a listed post that waits for it, and takes it off the list in the same `transaction`.
+/// Returns `false` when no fact can carry the post.
+pub(crate) async fn publish_waiting(
+    database: &Database,
+    mut transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: Uuid,
+    listed: Uuid,
+    post_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    match publish(&mut transaction, owner, post_id, Cause::Post, None).await {
+        Ok(_) => {
+            waits_no_more(&mut transaction, listed).await?;
+            transaction.commit().await?;
+            Ok(true)
+        }
+        Err(PublishError::Persistence(error)) => Err(error),
+        // Such a post would otherwise take a place in every portion.
+        Err(error) => {
+            tracing::error!(%error, "a post cannot be published");
+            transaction.rollback().await?;
+            waits_no_more(&mut *database.pool().acquire().await?, listed).await?;
+            Ok(false)
+        }
+    }
+}
+
+async fn waits_no_more(connection: &mut PgConnection, listed: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update threads_archive.library_posts set publish_due = false where source_id = $1",
+    )
+    .bind(listed)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 /// What a snapshot says about the post, without the members that change when the same thing is
 /// observed again.
 fn statement(mut snapshot: serde_json::Value) -> serde_json::Value {
@@ -258,57 +295,77 @@ struct Shown {
     availability: UpstreamAvailability,
 }
 
-/// Chooses the evidence. A text of the official API wins, then one of a data export, because the
-/// provider gave both. Then comes the newest text that a browser of the owner showed.
-fn choose(evidence: Option<&OwnerEvidence>, post_id: Uuid) -> Result<Shown, PublishError> {
-    let shown_at = evidence.and_then(|evidence| evidence.shown_at);
-    // The clock of a device can run ahead. A text of the provider must still be the newer one.
-    let not_before_shown = |at: DateTime<Utc>| shown_at.map_or(at, |shown| shown.max(at));
-    let official = evidence.and_then(|evidence| {
-        Some(Shown {
-            text: evidence.official_text.clone(),
-            acquisition: AcquisitionMethod::OfficialApi,
-            saved_authority: SavedAuthority::AuthoritativePlatformState,
-            observed_at: not_before_shown(evidence.official_at?),
-            raw_kind: Some("api_response"),
-            availability: UpstreamAvailability::Available,
-        })
+/// Chooses the evidence. A text of the official API wins. Between a data export and a browser of the
+/// owner, the newer text wins.
+fn choose(evidence: &OwnerEvidence, post_id: Uuid) -> Result<Shown, PublishError> {
+    // Knowledge passes over a fact that is older than the last one. A text of the provider can come
+    // after a capture that is newer, so it takes the time of the newest evidence.
+    let newest = [
+        evidence.official_at,
+        evidence.exported_at,
+        evidence.shown_at,
+        evidence.saved_at,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .ok_or(PublishError::NothingToPublish(post_id))?;
+    let official = evidence.official_at.map(|_| Shown {
+        text: evidence.official_text.clone(),
+        acquisition: AcquisitionMethod::OfficialApi,
+        saved_authority: SavedAuthority::AuthoritativePlatformState,
+        observed_at: newest,
+        raw_kind: Some("api_response"),
+        availability: UpstreamAvailability::Available,
     });
-    let exported = evidence.and_then(|evidence| {
-        Some(Shown {
-            text: evidence.export_text.clone(),
-            acquisition: AcquisitionMethod::DataExport,
-            saved_authority: SavedAuthority::ExportObservation,
-            observed_at: not_before_shown(evidence.exported_at?),
-            raw_kind: Some("export_archive"),
-            availability: UpstreamAvailability::Available,
-        })
+    let exported = evidence.exported_at.map(|_| Shown {
+        text: evidence.export_text.clone(),
+        acquisition: AcquisitionMethod::DataExport,
+        saved_authority: SavedAuthority::ExportObservation,
+        observed_at: newest,
+        raw_kind: Some("export_archive"),
+        // Threads keeps the link of a post that is gone, and then without its text.
+        availability: if evidence.export_text.is_some() {
+            UpstreamAvailability::Available
+        } else {
+            UpstreamAvailability::Unavailable
+        },
     });
-    let captured = |text, method: &str, at| {
-        Ok::<_, PublishError>(Shown {
-            // The browser showed the post. A link alone proves nothing about it.
-            availability: if Option::is_some(&text) {
-                UpstreamAvailability::Available
-            } else {
-                UpstreamAvailability::Unavailable
-            },
-            text,
-            acquisition: capture_acquisition(method, post_id)?,
+    // A browser showed the post when it brought the text. A link alone proves nothing about it.
+    let shown = evidence
+        .shown_text
+        .clone()
+        .zip(evidence.shown_at)
+        .map(|(text, at)| Shown {
+            text: Some(text),
+            acquisition: AcquisitionMethod::BrowserExtension,
             saved_authority: SavedAuthority::ExplicitUserCapture,
             observed_at: at,
             raw_kind: None,
-        })
-    };
-    let shown = evidence
-        .and_then(|evidence| Some((evidence.shown_text.clone()?, evidence.shown_at?)))
-        .map(|(text, at)| captured(Some(text), "browser_extension", at))
-        .transpose()?;
+            availability: UpstreamAvailability::Available,
+        });
     let saved = evidence
-        .and_then(|evidence| Some((evidence.saved_method.as_deref()?, evidence.saved_at?)))
-        .map(|(method, at)| captured(None, method, at))
+        .saved_method
+        .as_deref()
+        .zip(evidence.saved_at)
+        .map(|(method, at)| {
+            Ok::<_, PublishError>(Shown {
+                text: None,
+                acquisition: capture_acquisition(method, post_id)?,
+                saved_authority: SavedAuthority::ExplicitUserCapture,
+                observed_at: at,
+                raw_kind: None,
+                availability: UpstreamAvailability::Unavailable,
+            })
+        })
         .transpose()?;
 
-    let mut candidates = [official, exported, shown, saved]
+    let [first, second] = if evidence.shown_at > evidence.exported_at {
+        [shown, exported]
+    } else {
+        [exported, shown]
+    };
+    let mut candidates = [official, first, second, saved]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
@@ -333,9 +390,11 @@ async fn build_snapshot(
     cause: Cause,
 ) -> Result<SocialSourceSnapshot, PublishError> {
     let invalid = |error: &dyn std::fmt::Display| violation(post_id, error);
-    let post = load_post(connection, post_id).await?;
-    let evidence = library::owner_evidence(connection, owner, &post.provider_post_id).await?;
-    let shown = choose(evidence.as_ref(), post_id)?;
+    let code = load_code(connection, post_id).await?;
+    let evidence = library::owner_evidence(connection, owner, &code)
+        .await?
+        .ok_or(PublishError::NothingToPublish(post_id))?;
+    let shown = choose(&evidence, post_id)?;
     let social_source_id = ensure_source(
         connection,
         owner,
@@ -344,18 +403,10 @@ async fn build_snapshot(
             Cause::Capture(capture_id) => Some(capture_id),
             Cause::Post => None,
         },
-        evidence.as_ref().map_or_else(
-            || source_identity(owner, &post.permalink),
-            |evidence| evidence.source_id,
-        ),
+        evidence.source_id,
     )
     .await?;
-    let relations = evidence
-        .iter()
-        .flat_map(|evidence| &evidence.relations.0)
-        .map(|relation| social_relation(&relation.relation_kind, &relation.target_post_id, post_id))
-        .collect::<Result<Vec<_>, _>>()?;
-    let content_digest = content_digest(shown.text.as_deref(), &relations, post_id)?;
+    let content_digest = content_digest(shown.text.as_deref(), post_id)?;
     let text = shown
         .text
         .as_deref()
@@ -370,20 +421,20 @@ async fn build_snapshot(
         social_source_id: SocialSourceId::parse(&social_source_id.to_string())
             .map_err(|error| invalid(&error))?,
         platform: Platform::parse(PLATFORM).map_err(|error| invalid(&error))?,
-        external_post_id: EntityLocalId::parse(&post.provider_post_id)
-            .map_err(|error| invalid(&error))?,
-        permalink: Some(PostPermalink::parse(&post.permalink).map_err(|error| invalid(&error))?),
+        external_post_id: EntityLocalId::parse(&code).map_err(|error| invalid(&error))?,
+        permalink: Some(
+            PostPermalink::parse(&evidence.permalink).map_err(|error| invalid(&error))?,
+        ),
         owner: TenantRef::parse(&format!("user:{owner}")).map_err(|error| invalid(&error))?,
         author: None,
         published_at: evidence
-            .as_ref()
-            .and_then(|evidence| evidence.published_at)
+            .published_at
             .map(|value| timestamp(value, post_id))
             .transpose()?,
         captured_at: timestamp(shown.observed_at, post_id)?,
         text,
         media: Vec::new(),
-        relations,
+        relations: Vec::new(),
         folders: Vec::new(),
         content_digest,
         raw_blob,
@@ -423,28 +474,13 @@ fn missing_text(operation_id: Uuid) -> Result<WarningEnvelope, PublishError> {
     })
 }
 
-struct StoredPost {
-    provider_post_id: String,
-    permalink: String,
-}
-
-library::from_row!(StoredPost {
-    provider_post_id,
-    permalink
-});
-
-/// Reads the shared record of a post. It holds no text and no state of an owner.
-async fn load_post(
-    connection: &mut PgConnection,
-    post_id: Uuid,
-) -> Result<StoredPost, PublishError> {
-    sqlx::query_as(
-        "select provider_post_id, permalink from threads_archive.posts where post_id = $1",
-    )
-    .bind(post_id)
-    .fetch_optional(connection)
-    .await?
-    .ok_or(PublishError::NothingToPublish(post_id))
+/// The code of a post. Everything else that a fact says comes from the evidence of its owner.
+async fn load_code(connection: &mut PgConnection, post_id: Uuid) -> Result<String, PublishError> {
+    sqlx::query_scalar("select provider_post_id from threads_archive.posts where post_id = $1")
+        .bind(post_id)
+        .fetch_optional(connection)
+        .await?
+        .ok_or(PublishError::NothingToPublish(post_id))
 }
 
 /// The newest raw object of a kind behind a post. An answer of the official API counts only for the
@@ -484,25 +520,11 @@ async fn load_raw(
     .transpose()
 }
 
-fn social_relation(
-    kind: &str,
-    target: &str,
-    operation_id: Uuid,
-) -> Result<SocialRelation, PublishError> {
-    Ok(SocialRelation {
-        relation_kind: SocialRelationKind::parse(kind)
-            .map_err(|error| violation(operation_id, error))?,
-        target_post_id: EntityLocalId::parse(target)
-            .map_err(|error| violation(operation_id, error))?,
-    })
-}
-
-/// The library identity of the post at `permalink` for `owner`.
+/// The library identity of the post at the canonical `permalink` for `owner`. The code alone decides,
+/// because the address of one post can come with or without a handle, and a handle can change.
 pub(crate) fn source_identity(owner: Uuid, permalink: &str) -> Uuid {
-    Uuid::new_v5(
-        &IDENTITY_NAMESPACE,
-        format!("{owner}\0{permalink}").as_bytes(),
-    )
+    let code = permalink.rsplit('/').next().unwrap_or(permalink);
+    Uuid::new_v5(&IDENTITY_NAMESPACE, format!("{owner}\0{code}").as_bytes())
 }
 
 async fn ensure_source(
@@ -548,15 +570,8 @@ fn digest_from_bytes(bytes: &[u8], subject: Uuid) -> Result<ContentDigest, Publi
 
 /// The digest of the content alone. Knowledge keeps one analysis for each digest, so a change of
 /// the provenance must not change it.
-fn content_digest(
-    text: Option<&str>,
-    relations: &[SocialRelation],
-    subject: Uuid,
-) -> Result<ContentDigest, PublishError> {
-    let material = serde_json::to_vec(&serde_json::json!({
-        "text": text,
-        "relations": relations,
-    }))?;
+fn content_digest(text: Option<&str>, subject: Uuid) -> Result<ContentDigest, PublishError> {
+    let material = serde_json::to_vec(&serde_json::json!({"text": text, "relations": []}))?;
     digest_from_bytes(&Sha256::digest(material), subject)
 }
 

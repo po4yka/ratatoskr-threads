@@ -35,15 +35,25 @@ async fn spawn_service(database_url: &str, admin_port: u16) -> Child {
     spawn_service_on(database_url, admin_port, free_port(), &nats_url()).await
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "boot-test helper: a failed step is a failed test"
-)]
 async fn spawn_service_on(
     database_url: &str,
     admin_port: u16,
     api_port: u16,
     bus_url: &str,
+) -> Child {
+    spawn_service_with(database_url, admin_port, api_port, bus_url, None).await
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "boot-test helper: a failed step is a failed test"
+)]
+async fn spawn_service_with(
+    database_url: &str,
+    admin_port: u16,
+    api_port: u16,
+    bus_url: &str,
+    raw_object_root: Option<&std::path::Path>,
 ) -> Child {
     ensure_edge_provisioning().await;
     let log = std::fs::File::create(log_path(admin_port)).expect("the log file opens");
@@ -58,6 +68,7 @@ async fn spawn_service_on(
             format!("127.0.0.1:{api_port}"),
         )
         .env("RATATOSKR__BUS__URL", bus_url)
+        .envs(raw_object_root.map(|root| ("RATATOSKR__STORAGE__RAW_OBJECT_ROOT", root)))
         .stdout(log.try_clone().expect("the log handle clones"))
         .stderr(log)
         .spawn()
@@ -277,6 +288,42 @@ async fn invalid_configuration_exits_78_with_value_free_report() {
     assert!(rendered.contains("RATATOSKR__ADMIN__LISTEN_ADDRESS"));
     assert!(rendered.contains("RATATOSKR__LIMITS__SHUTDOWN_TIMEOUT_MS"));
     assert!(!rendered.contains("10.9.8.7"), "values never render");
+}
+
+/// The receipt of Data Exports needs a place for their archives. The task that imports them first
+/// removes what an earlier process left unfinished.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_place_for_archives_turns_the_import_of_data_exports_on() {
+    let test = TestDatabase::create().await.expect("a fresh test database");
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test.name());
+    std::fs::create_dir_all(root.join("tmp")).expect("a directory");
+    let (abandoned, recent) = (root.join("tmp/abandoned"), root.join("tmp/recent"));
+    std::fs::write(&recent, b"a part").expect("a file");
+    let two_days_ago = std::fs::metadata(&recent)
+        .and_then(|file| file.modified())
+        .expect("a time")
+        - Duration::from_hours(48);
+    std::fs::File::create(&abandoned)
+        .and_then(|file| file.set_modified(two_days_ago))
+        .expect("an old file");
+
+    let (admin, api) = (free_port(), free_port());
+    let url = test_url(test.name());
+    let mut child = spawn_service_with(&url, admin, api, &nats_url(), Some(&root)).await;
+    let ready = wait_for_readiness(&mut child, admin, 200, READY_TIMEOUT).await;
+    assert!(ready.contains("data_exports"), "{ready}");
+    assert!(!abandoned.exists());
+    assert!(recent.exists());
+    let (status, body) = http_get(api, "/v1/capabilities").expect("the listener answers");
+    assert_eq!(status, 200);
+    assert!(body.contains("social_export.receipt"), "{body}");
+
+    send_sigterm(&child);
+    let exited = wait_with_timeout(&mut child, SHUTDOWN_TIMEOUT).expect("no spawn error");
+    assert_eq!(exited, Some(0));
+    std::fs::remove_dir_all(&root).expect("the directory is removed");
+    test.cleanup().await.expect("cleanup drops");
 }
 
 /// Edge reaches the product listener, so it must carry no operator route, and the operator plane

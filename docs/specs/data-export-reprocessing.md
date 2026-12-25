@@ -42,8 +42,8 @@ diagnostics go to standard error. The exit code is 0 for success, 2 for wrong us
 
 ## Limits of the evidence
 
-- The [import](data-export-import.md) rules stay in force for every parser version: archive limits, path
-  checks, unknown sections, owner scope and the `export_observation` ceiling. No result claims native Saved
+- The [import](data-export-import.md) rules stay in force for every parser version: archive limits,
+  files that are not read, owner scope and the `export_observation` ceiling. No result claims native Saved
   membership.
 - Absence never deletes. When a newer parser omits a category that an earlier run had, the report shows the
   difference, and no capture, source or post goes.

@@ -8,7 +8,7 @@
 4. Keep the text that the browser extension sends with a capture, and ask the provider nothing for a capture.
 5. Import user-provided Data Exports safely and support optional separately consented publishing.
 
-An operator connects an account (goal 1). Of goal 2 the own posts are archived; replies need another permission and are not. The product offers goals 3 and 4. The import of goal 5 exists in code, and its entry point waits for a decision of the owner; publishing does not exist.
+An operator connects an account (goal 1). Of goal 2 the own posts are archived; replies need another permission and are not. The product offers goals 3 and 4, and of goal 5 the import of the saved posts; publishing does not exist.
 
 ## Non-goals
 

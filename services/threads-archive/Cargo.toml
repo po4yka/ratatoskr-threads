@@ -19,9 +19,11 @@ path = "src/main.rs"
 axum.workspace = true
 async-nats.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 ratatoskr-error-contracts.workspace = true
 ratatoskr-identifiers.workspace = true
 ratatoskr-service-runtime.workspace = true
+ratatoskr-social-contracts.workspace = true
 ratatoskr-threads-archive = { workspace = true }
 secrecy.workspace = true
 serde.workspace = true
@@ -29,7 +31,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 uuid.workspace = true
 
@@ -38,9 +40,9 @@ http-body-util.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 ratatoskr-threads-archive = { workspace = true, features = ["test-support"] }
+sha2.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-zip.workspace = true
 
 [lints]
 workspace = true

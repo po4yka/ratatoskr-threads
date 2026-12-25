@@ -7,7 +7,8 @@ result links back to the exact version that Knowledge analysed.
 
 - The first published version of a post for an owner is one `social.source.captured.v1`. Each later fact about
   it is a `social.source.updated.v1`.
-- A capture, an [own post](own-account-sync.md) that the official API listed and a completed Data Export observation of the owner publish.
+- A capture publishes at once. An [own post](own-account-sync.md) that the official API listed and a post of a
+  [Data Export](data-export-import.md#facts-in-portions) publish in small portions.
 - When an operation waits and a text is known, a fact is always published, also when nothing changed: Knowledge
   ends the operation with the analysis that exists. Otherwise an unchanged state publishes nothing.
 - A state is unchanged when the last fact says the same about the post. The capture time and the raw reference
@@ -30,19 +31,20 @@ connected never reaches the fact.
 | Text | Wins when |
 |---|---|
 | Official API | the API gave a text for the post of an account of the owner |
-| Data Export | there is no text of the official API |
-| Browser | there is no text of the provider. The newest `captured_at` wins, and an older one is history |
+| Data Export | there is no text of the official API, and [the time of the export](data-export-import.md#the-time-of-an-export) is not before the newest text of the browser |
+| Browser | there is no text of the official API, and none of a newer export. The newest `captured_at` wins, and an older one is history |
 
 - A capture without a text never removes a known text. The snapshot then has the known text.
 - Knowledge takes the version with the later `captured_at` as the current one. A snapshot whose text comes from
-  the provider therefore has a time that is not before the newest text of the browser.
+  the official API or an export therefore has the time of the newest evidence of any kind. Otherwise a link that was
+  saved after the export was made would hide the text.
 - A snapshot with a text is `complete`. One without a text is `partial`, with the warning
   `social.source.text_not_available`, and gives a consumer a saved link and nothing to analyse.
-- The content digest covers the text and the relations. A change of the provenance alone gives the same digest,
+- The content digest covers the text. A change of the provenance alone gives the same digest,
   so Knowledge makes no second analysis for it.
 - `raw_blob` names the answer of the official API or the export archive of the owner. A capture has none.
-- `upstream_availability` is `available` when the evidence shows the post: a text of the browser, the official
-  API or an export. It is `unavailable` for a link without a text. That means that nobody has shown the post, not
+- `upstream_availability` is `available` when the evidence shows the post: a text of the browser or of an
+  export, or an answer of the official API. It is `unavailable` for a link without a text. That means that nobody has shown the post, not
   that it is gone: nobody asks Threads. No fact says `deleted_upstream`.
 - The provenance follows the text or, without one, the holding. No fact claims native Saved-list membership.
 

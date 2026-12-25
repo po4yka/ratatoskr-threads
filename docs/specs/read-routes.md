@@ -17,7 +17,7 @@ What a user can read from the archive: their captured, imported and own posts, a
 | `GET /v1/threads/data-exports` | A list of data exports, newest `received_at` first | [data-exports.json](../examples/read-routes/data-exports.json) |
 | `GET /v1/threads/data-exports/{data_export_id}` | One data export | [data-export.json](../examples/read-routes/data-export.json) |
 
-- Nothing else answers on the listener. Another path is `404` and another method on a route is `405`. The listener has no command, so Edge can reach none through the prefix.
+- The listener also carries [the receipt of Data Exports](data-export-import.md#receipt), outside the prefix, so a client cannot reach it through the prefix. Nothing else answers. Another path is `404` and another method on a route is `405`.
 - Every answer has `Cache-Control: no-store`.
 - A time is a contract `WireTimestamp`: RFC 3339 in UTC with `Z`.
 - Each example is the answer of the real handler to synthetic rows. A test fails when a file and the handler differ.
@@ -35,22 +35,22 @@ What a user can read from the archive: their captured, imported and own posts, a
 | Member | Meaning |
 |---|---|
 | `source_id` | The `social_source_id` of the published facts |
-| `permalink` | The canonical permalink of a capture or an own post, or the permalink that the export states |
-| `author` | The handle in the permalink, or `null` when the permalink has another form. No provider answer confirmed it |
+| `permalink` | The [canonical permalink](permalink-canonicalization.md), with the handle when any evidence of the user gave it |
+| `author` | The handle in the permalink, or `null` when the permalink has none, as in a Data Export. No provider answer confirmed it |
 | `excerpt` | In a list: the first 280 characters of the text, or `null` |
 | `text` | In one post: the whole text, or `null` |
-| `relations` | In one post: `relation_kind` and `target_post_id` of each relation that the evidence of the user names |
+| `relations` | In one post: always empty. No lane of this service records relations yet |
 | `collected_at` | The time of the capture, the receipt time of the export, or the time when the own post was first listed. The first of them stays |
 | `media` | Always empty. No lane of this service records media facts yet |
 | `acquisition` | `official_api` and `authoritative_platform_state` for an own post. Otherwise `method` and `saved_authority` of the newest capture, or `data_export` and `export_observation` without one, and `data_export_id`, the first export that named the post, or `null` |
 | `availability` | `available` with `observed_at`, the time when the official API gave the own post in its present form or, without one, the capture time of the newest text that the browser of the user showed. Otherwise `unknown` and `null` |
 
 - `available` says that the post could be read at `observed_at`, and nothing about now. `unknown` is a post that nobody has shown: a saved link, or a post that only an export names. Nobody asks Threads whether a post still exists, and a post that a later listing does not name stays as it is, so no other state occurs.
-- `text` is the text of the official API for an own post, else the text of the Data Export of the user or, without one, the text with the newest capture time that the browser extension sent. A capture without a text never hides it. A post without any text says `null`, never an empty string.
+- `text` is the text of the official API for an own post, else the newer one of two: the text of the Data Export of the user, at [the time of that export](data-export-import.md#the-time-of-an-export), and the text with the newest capture time that the browser extension sent. A capture without a text never hides it. A post without any text says `null`, never an empty string.
 - A text is plain text, not markup. A client escapes it before it shows it.
 - `saved_authority` is `explicit_user_capture`, `export_observation` or `authoritative_platform_state`. The last one says that the user published the post. None says that the post is in the native Saved list of Threads now. No member says so, because Threads offers no interface that reads that list.
 - One post is one item for a user, whether they captured it, imported it or published it, and however often. Nothing moves it.
-- The archive shares its post records between users. A text, a relation and an availability come only from the captures, the exports and the connected account of the user who asks.
+- The archive shares its post records between users. A text and an availability come only from the captures, the exports and the connected account of the user who asks.
 - A post leaves the list when its last capture is removed, unless an export or the official API named it.
 - The posts of a connected account are listed from the first [listing](own-account-sync.md) on, before their analysis. A disconnected account keeps its posts.
 
@@ -61,8 +61,8 @@ What a user can read from the archive: their captured, imported and own posts, a
 | `data_export_id` | The identifier of the import run |
 | `state` | `running`, `completed`, `completed_with_warnings` or `failed` |
 | `received_at`, `size_bytes` | When the archive arrived, and its size |
-| `failure` | The closed failure class of a failed run, or `null` |
-| `records` | `null` until the import completed. Then `posts`, the distinct posts, and `processed`, which counts posts, relations and the files that no parser reads |
+| `failure` | The [closed code](data-export-import.md#the-end-of-the-operation) of a failed run, or `null` |
+| `records` | `null` until the import completed. Then `posts`, the distinct posts, and `processed`, which also counts the records without a post, the posts without their text and the files that are not read |
 | `completeness` | `null` until the import completed. Then the counts `matched`, `export_only`, `capture_only` and `not_comparable`, the `warnings`, and the `disclaimer` that says what the comparison does not prove |
 
 [data-export-import.md](data-export-import.md) describes the states and the counts.

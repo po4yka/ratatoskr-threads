@@ -58,7 +58,7 @@ UMask=0077
 SupplementaryGroups=ratatoskr
 ReadOnlyPaths=/etc/ratatoskr/threads.nkey
 # RATATOSKR__STORAGE__RAW_OBJECT_ROOT, the only place that the service writes. The `-` lets the unit
-# start before the directory exists, because only the own posts of a connected account need it.
+# start before the directory exists, because the captures do not need it.
 ReadWritePaths=-/mnt/nvme/ratatoskr/blobs/ratatoskr-threads
 
 [Install]

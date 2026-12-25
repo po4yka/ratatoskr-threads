@@ -4,7 +4,7 @@
 
 Read routes for one user on the product listener: [`read-routes`](specs/read-routes.md).
 
-The operator commands [`connect` and `disconnect`](specs/official-oauth.md#commands), explicit capture, Data Export import, optional publish/reply, privacy/delete, and operation commands. No route or command starts the Data Export import; its entry point waits for a decision of the owner.
+The operator commands [`connect` and `disconnect`](specs/official-oauth.md#commands), explicit capture, Data Export import, optional publish/reply, privacy/delete, and operation commands. Platform delivers a Data Export to [`POST /v1/data-exports`](specs/data-export-import.md#receipt).
 
 ## Outbound
 

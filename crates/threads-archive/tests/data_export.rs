@@ -1,617 +1,724 @@
-//! Contract tests for safe Data Export receipt and parsing.
+//! The receipt and the import of a synthetic Data Export, and the facts that come of it.
 
 #![allow(
-    clippy::cast_possible_wrap,
     clippy::expect_used,
+    clippy::indexing_slicing,
     clippy::panic,
-    reason = "assertions and synthetic fixture setup in an integration test"
+    reason = "the disposable database and directory are the integration contract"
 )]
 
-use std::collections::BTreeSet;
-use std::io::{Cursor, Write as _};
+mod common;
 
-use ratatoskr_threads_archive::data_export::{
-    DataExportStore, ExportError, ExportLimits, ReceiptOutcome, completeness_report,
-    extract_archive, inspect_archive, parse_export,
-};
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use ratatoskr_identifiers::{TenantRef, UserId};
+use ratatoskr_operation_contracts::OperationReported;
+use ratatoskr_service_runtime::{Disposition, Incoming, Processor as _};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
+
+use ratatoskr_threads_archive::account_sync::PORTION;
+use ratatoskr_threads_archive::browser_capture_inbox::BrowserCaptureHandler;
+use ratatoskr_threads_archive::data_export::saved_posts::Refusal;
+use ratatoskr_threads_archive::data_export::{DataExports, Delivery, ImportEnd, ReceiveError};
+use ratatoskr_threads_archive::nats;
+use ratatoskr_threads_archive::privacy_deletion::{DeletionRequest, DeletionStore, DeletionTarget};
 use ratatoskr_threads_archive::raw_objects::RawObjectStore;
 use ratatoskr_threads_archive::test_support::TestDatabase;
-use uuid::Uuid;
-use zip::write::SimpleFileOptions;
+use ratatoskr_threads_archive::test_support::export_fixture::{SAVED, export, saved_post, zip};
 
-#[test]
-fn zip_slip_is_refused_before_any_projection() {
-    let archive = zip_with_entries(&[("../outside.json", b"{}")]);
+const REPORTED: &str = "evt.platform.operation.reported.v1";
+/// 2026-08-17T06:30:00Z.
+const SAVED_AT: i64 = 1_786_948_200;
+/// The post that the shared capture command names.
+const CAPTURED_CODE: &str = "AbCd1";
 
-    let error = inspect_archive(&archive, ExportLimits::default())
-        .expect_err("traversal entry must be refused before parsing");
-
-    assert!(
-        matches!(error, ExportError::Limit { limit: "path", .. }),
-        "expected a path-safety refusal, got {error:?}"
-    );
-}
-
-#[test]
-fn declared_decompressed_byte_limit_is_refused_before_parser_projection() {
-    let archive = zip_with_entries(&[("threads/posts.json", b"0123456789")]);
-    let limits = ExportLimits {
-        max_decompressed_bytes: 9,
-        ..ExportLimits::default()
-    };
-
-    let error = inspect_archive(&archive, limits)
-        .expect_err("an over-limit declared entry must be refused before parsing");
-
-    assert!(
-        matches!(
-            error,
-            ExportError::Limit {
-                limit: "decompressed_bytes",
-                ..
-            }
-        ),
-        "expected a decompressed-byte refusal, got {error:?}"
-    );
-}
-
-#[test]
-fn entry_count_limit_is_refused_before_parser_projection() {
-    let archive = zip_with_entries(&[("one.json", b"{}"), ("two.json", b"{}")]);
-    let limits = ExportLimits {
-        max_entries: 1,
-        ..ExportLimits::default()
-    };
-
-    let error = inspect_archive(&archive, limits)
-        .expect_err("an over-limit entry count must be refused before parsing");
-
-    assert!(
-        matches!(
-            error,
-            ExportError::Limit {
-                limit: "entry_count",
-                ..
-            }
-        ),
-        "expected an entry-count refusal, got {error:?}"
-    );
-}
-
-#[test]
-fn nesting_limit_is_refused_deterministically() {
-    let archive = zip_with_entries(&[("a/b/c/d/e.json", b"{}")]);
-    let limits = ExportLimits {
-        max_path_depth: 4,
-        ..ExportLimits::default()
-    };
-
-    let error = inspect_archive(&archive, limits)
-        .expect_err("an over-nested entry must be refused before parsing");
-
-    assert!(
-        matches!(
-            error,
-            ExportError::Limit {
-                limit: "path_depth",
-                ..
-            }
-        ),
-        "expected a path-depth refusal, got {error:?}"
-    );
-}
-
-#[test]
-fn compression_ratio_limit_is_refused_deterministically() {
-    let payload = vec![b'x'; 4_096];
-    let archive = deflated_zip("threads/posts.json", &payload);
-    let limits = ExportLimits {
-        max_compression_ratio: 2,
-        ..ExportLimits::default()
-    };
-
-    let error = inspect_archive(&archive, limits)
-        .expect_err("a high-ratio entry must be refused before parsing");
-
-    assert!(
-        matches!(
-            error,
-            ExportError::Limit {
-                limit: "compression_ratio",
-                ..
-            }
-        ),
-        "expected a compression-ratio refusal, got {error:?}"
-    );
-}
-
-#[test]
-fn completeness_report_counts_overlap_differences_and_non_comparable_captures() {
-    let exports = BTreeSet::from(["a".to_owned(), "b".to_owned(), "c".to_owned()]);
-    let report = completeness_report(
-        &exports,
-        vec![
-            Some("a".to_owned()),
-            Some("b".to_owned()),
-            Some("d".to_owned()),
-            None,
-        ],
-    );
-
-    assert_eq!(report.export_identities, 3);
-    assert_eq!(report.matched_captures, 2);
-    assert_eq!(report.export_only, 1);
-    assert_eq!(report.capture_only, 1);
-    assert_eq!(report.non_comparable_captures, 1);
-}
-
-#[test]
-fn supported_fixture_normalizes_deterministic_export_posts_and_relations() {
-    let manifest = br#"{
-        "version":"threads-export-v1",
-        "posts":[
-            {"id":"post-b","permalink":"https://threads.net/@u/post/b","text":"b"},
-            {"id":"post-a","permalink":"https://threads.net/@u/post/a","text":"a"}
-        ],
-        "relations":[
-            {"from":"post-b","kind":"reply","to":"post-a"}
-        ]
-    }"#;
-    let first = zip_with_entries(&[("ignored.json", b"{}"), ("threads_export.json", manifest)]);
-    let second = zip_with_entries(&[("threads_export.json", manifest), ("ignored.json", b"{}")]);
-
-    let first = parse_export(&first, ExportLimits::default()).expect("fixture one parses");
-    let second = parse_export(&second, ExportLimits::default()).expect("fixture two parses");
-
-    assert_eq!(
-        first, second,
-        "entry ordering must not change normalized output"
-    );
-    assert_eq!(first.parser_version, "threads-export-v1-parser-1");
-    assert_eq!(
-        first
-            .posts
-            .iter()
-            .map(|post| post.provider_post_id.as_str())
-            .collect::<Vec<_>>(),
-        ["post-a", "post-b"]
-    );
-    assert_eq!(first.relations.len(), 1);
-    assert_eq!(first.unknown_entries, ["ignored.json"]);
-}
-
-#[test]
-fn safe_extraction_writes_only_beneath_the_owned_root() {
-    let archive = zip_with_entries(&[("threads/posts.json", b"safe fixture")]);
-    let root = std::env::temp_dir().join(format!("threads-export-extract-{}", Uuid::now_v7()));
-
-    let extracted = extract_archive(&archive, ExportLimits::default(), &root)
-        .expect("safe fixture extracts beneath its owned root");
-
-    assert_eq!(extracted.entry_names, ["threads/posts.json"]);
-    assert_eq!(
-        std::fs::read(root.join("threads/posts.json")).expect("owned file reads"),
-        b"safe fixture"
-    );
-    std::fs::remove_dir_all(root).expect("owned extraction root drops");
-}
-
-#[tokio::test]
-async fn receipt_retains_immutable_bytes_and_replays_per_owner() {
-    let database = TestDatabase::create()
-        .await
-        .expect("disposable archive database starts");
-    let root = std::env::temp_dir().join(format!("threads-export-test-{}", Uuid::now_v7()));
-    let store = DataExportStore::new(&database.database, RawObjectStore::new(root.clone()));
-    let owner = Uuid::now_v7();
-    let archive = b"received-before-inspection";
-
-    let ReceiptOutcome::Created(first) = store
-        .receive(owner, archive)
-        .await
-        .expect("first immutable receipt stores")
-    else {
-        panic!("first receipt must create an import run");
-    };
-    let ReceiptOutcome::Replayed(second) = store
-        .receive(owner, archive)
-        .await
-        .expect("identical receipt replays")
-    else {
-        panic!("identical owner receipt must replay");
-    };
-    let ReceiptOutcome::Created(other_owner) = store
-        .receive(Uuid::now_v7(), archive)
-        .await
-        .expect("another owner receives an independently scoped run")
-    else {
-        panic!("another owner must not replay this owner's run");
-    };
-
-    assert_eq!(first, second, "replay keeps immutable receipt evidence");
-    assert_ne!(
-        first.run_id, other_owner.run_id,
-        "owner boundary scopes replay"
-    );
-    assert_eq!(first.archive_byte_size, archive.len() as i64);
-    assert!(
-        first
-            .archive_blob_ref
-            .starts_with("threads-archive/raw/sha256/"),
-        "receipt exposes a content-addressed service-owned BlobRef"
-    );
-    database.cleanup().await.expect("disposable database drops");
-    tokio::fs::remove_dir_all(root)
-        .await
-        .expect("raw fixture directory drops");
-}
-
-#[tokio::test]
-async fn streamed_receipt_hashes_the_received_chunks() {
-    let database = TestDatabase::create()
-        .await
-        .expect("disposable archive database starts");
-    let root = std::env::temp_dir().join(format!("threads-export-stream-{}", Uuid::now_v7()));
-    let store = DataExportStore::new(&database.database, RawObjectStore::new(root.clone()));
-    let (mut writer, mut reader) = tokio::io::duplex(64);
-    tokio::io::AsyncWriteExt::write_all(&mut writer, b"chunk-one")
-        .await
-        .expect("first synthetic chunk writes");
-    tokio::io::AsyncWriteExt::write_all(&mut writer, b"-chunk-two")
-        .await
-        .expect("second synthetic chunk writes");
-    drop(writer);
-
-    let ReceiptOutcome::Created(receipt) = store
-        .receive_stream(Uuid::now_v7(), &mut reader)
-        .await
-        .expect("streamed receipt stores")
-    else {
-        panic!("first streamed receipt must create an import run");
-    };
-
-    assert_eq!(receipt.archive_byte_size, 19);
-    database.cleanup().await.expect("disposable database drops");
-    tokio::fs::remove_dir_all(root)
-        .await
-        .expect("raw fixture directory drops");
-}
-
-#[tokio::test]
-async fn received_export_reconciles_once_and_preserves_unknown_sections_with_a_report() {
-    let database = TestDatabase::create()
-        .await
-        .expect("disposable archive database starts");
-    let root = std::env::temp_dir().join(format!("threads-export-import-{}", Uuid::now_v7()));
-    let store = DataExportStore::new(&database.database, RawObjectStore::new(root.clone()));
-    let owner = Uuid::now_v7();
-    let manifest = br#"{
-        "version":"threads-export-v1",
-        "posts":[
-            {"id":"post_a","permalink":"https://threads.net/@u/post/a","text":"a"},
-            {"id":"post_b","permalink":"https://threads.net/@u/post/b","text":"b"}
-        ],
-        "relations":[{"from":"post_b","kind":"reply","to":"post_a"}]
-    }"#;
-    let archive = zip_with_entries(&[
-        ("threads_export.json", manifest),
-        ("unrecognized.json", br#"{"future":true}"#),
-    ]);
-    let ReceiptOutcome::Created(receipt) = store
-        .receive(owner, &archive)
-        .await
-        .expect("immutable receipt stores before import")
-    else {
-        panic!("first receipt must create an import run");
-    };
-
-    let first = store
-        .import(&receipt)
-        .await
-        .expect("supported archive reconciles from its retained blob");
-    let second = store
-        .import(&receipt)
-        .await
-        .expect("terminal import replays without new projection rows");
-
-    assert_eq!(first, second, "terminal report is replay-safe");
-    assert!(first.completed_with_warnings);
-    assert_eq!(first.records_processed, 4);
-    assert_eq!(first.completeness_report.export_identities, 2);
-    assert_eq!(first.completeness_report.export_only, 2);
-    let post_count: i64 = sqlx::query_scalar("select count(*) from threads_archive.posts")
-        .fetch_one(database.database.pool())
-        .await
-        .expect("normalized posts count");
-    let relation_count: i64 =
-        sqlx::query_scalar("select count(*) from threads_archive.post_relations")
-            .fetch_one(database.database.pool())
-            .await
-            .expect("normalized relations count");
-    let unknown_count: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.export_records where record_kind = 'unknown_section'",
-    )
-    .fetch_one(database.database.pool())
-    .await
-    .expect("unknown section record count");
-    let unknown_raw_count: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.export_records \
-         where record_kind = 'unknown_section' and raw_object_id is not null",
-    )
-    .fetch_one(database.database.pool())
-    .await
-    .expect("unknown section raw evidence count");
-    let export_provenance_count: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.posts \
-         where acquisition_method = 'data_export' and saved_authority = 'export_observation'",
-    )
-    .fetch_one(database.database.pool())
-    .await
-    .expect("export provenance count");
-    let outbox_count: i64 = sqlx::query_scalar("select count(*) from threads_archive.outbox")
-        .fetch_one(database.database.pool())
-        .await
-        .expect("Data Export source facts count");
-    assert_eq!((post_count, relation_count, unknown_count), (2, 1, 1));
-    assert_eq!(unknown_raw_count, 1);
-    assert_eq!(export_provenance_count, 2);
-    assert_eq!(outbox_count, 2, "replay adds no duplicate source fact");
-
-    database.cleanup().await.expect("disposable database drops");
-    tokio::fs::remove_dir_all(root)
-        .await
-        .expect("raw fixture directory drops");
-}
-
-#[tokio::test]
-async fn hostile_receipt_is_retained_then_marked_failed_without_any_projection() {
-    let database = TestDatabase::create()
-        .await
-        .expect("disposable archive database starts");
-    let root = std::env::temp_dir().join(format!("threads-export-hostile-{}", Uuid::now_v7()));
-    let store = DataExportStore::new(&database.database, RawObjectStore::new(root.clone()));
-    let archive = zip_with_entries(&[("../outside.json", b"{}")]);
-    let ReceiptOutcome::Created(receipt) = store
-        .receive(Uuid::now_v7(), &archive)
-        .await
-        .expect("hostile archive is retained before inspection")
-    else {
-        panic!("first hostile receipt must create an import run");
-    };
-
-    let error = store
-        .import(&receipt)
-        .await
-        .expect_err("hostile archive must fail after receipt but before projection");
-
-    assert!(matches!(error, ExportError::Limit { limit: "path", .. }));
-    let outcome: String =
-        sqlx::query_scalar("select outcome from threads_archive.export_runs where run_id = $1")
-            .bind(receipt.run_id)
-            .fetch_one(database.database.pool())
-            .await
-            .expect("terminal hostile outcome reads");
-    let post_count: i64 = sqlx::query_scalar("select count(*) from threads_archive.posts")
-        .fetch_one(database.database.pool())
-        .await
-        .expect("no projection count reads");
-    assert_eq!(outcome, "failed");
-    assert_eq!(post_count, 0, "refusal creates no normalized post");
-
-    database.cleanup().await.expect("disposable database drops");
-    tokio::fs::remove_dir_all(root)
-        .await
-        .expect("raw fixture directory drops");
-}
-
-#[tokio::test]
-async fn persisted_completeness_compares_export_with_owner_captures_without_deletion_claims() {
-    let database = TestDatabase::create()
-        .await
-        .expect("disposable archive database starts");
-    let root = std::env::temp_dir().join(format!("threads-export-report-{}", Uuid::now_v7()));
-    let store = DataExportStore::new(&database.database, RawObjectStore::new(root.clone()));
-    let owner = Uuid::now_v7();
-    let matched_post = insert_capture_post(&database, "post_a").await;
-    let capture_only_post = insert_capture_post(&database, "captured_only").await;
-    insert_capture(&database, owner, matched_post, "matched").await;
-    insert_capture(&database, owner, capture_only_post, "capture-only").await;
-    let archive = zip_with_entries(&[(
-        "threads_export.json",
-        br#"{
-            "version":"threads-export-v1",
-            "posts":[
-                {"id":"post_a","permalink":"https://threads.net/@u/post/a"},
-                {"id":"post_b","permalink":"https://threads.net/@u/post/b"}
-            ]
-        }"#,
-    )]);
-    let ReceiptOutcome::Created(receipt) = store
-        .receive(owner, &archive)
-        .await
-        .expect("report fixture receipt stores")
-    else {
-        panic!("first report fixture receipt must create an import run");
-    };
-
-    let outcome = store
-        .import(&receipt)
-        .await
-        .expect("report fixture import completes");
-
-    assert_eq!(outcome.completeness_report.export_identities, 2);
-    assert_eq!(outcome.completeness_report.matched_captures, 1);
-    assert_eq!(outcome.completeness_report.export_only, 1);
-    assert_eq!(outcome.completeness_report.capture_only, 1);
-    assert_eq!(outcome.completeness_report.non_comparable_captures, 0);
-    let captures: i64 =
-        sqlx::query_scalar("select count(*) from threads_archive.captures where user_ref = $1")
-            .bind(owner)
-            .fetch_one(database.database.pool())
-            .await
-            .expect("captures remain readable after partial export");
-    assert_eq!(captures, 2);
-
-    database.cleanup().await.expect("disposable database drops");
-    tokio::fs::remove_dir_all(root)
-        .await
-        .expect("raw fixture directory drops");
-}
-
-async fn insert_capture_post(database: &TestDatabase, provider_post_id: &str) -> Uuid {
-    let post_id = Uuid::now_v7();
-    sqlx::query(
-        "insert into threads_archive.posts \
-         (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
-         values ($1, $2, $3, 'post', 'share_extension', 'explicit_user_capture', 'active')",
-    )
-    .bind(post_id)
-    .bind(provider_post_id)
-    .bind(format!("https://threads.net/@u/post/{provider_post_id}"))
-    .execute(database.database.pool())
-    .await
-    .expect("synthetic capture post stores");
-    post_id
-}
-
-async fn insert_capture(
-    database: &TestDatabase,
+struct Archive {
+    test: TestDatabase,
+    root: PathBuf,
     owner: Uuid,
-    post_id: Uuid,
-    idempotency_key: &str,
-) {
-    sqlx::query(
-        "insert into threads_archive.captures \
-         (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, acquisition_method, \
-          saved_authority, client_source, captured_at) \
-         values ($1, $2, $3, $4, $5, $5, 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', now())",
-    )
-    .bind(Uuid::now_v7())
-    .bind(owner)
-    .bind(post_id)
-    .bind(idempotency_key)
-    .bind(format!("https://threads.net/@u/post/{idempotency_key}"))
-    .execute(database.database.pool())
-    .await
-    .expect("synthetic capture stores");
+    exports: DataExports,
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "synthetic in-memory fixture construction cannot receive untrusted I/O"
-)]
-fn zip_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = zip::ZipWriter::new(cursor);
-    for (name, bytes) in entries {
-        writer
-            .start_file(*name, SimpleFileOptions::default())
-            .expect("synthetic ZIP fixture entry starts");
-        writer
-            .write_all(bytes)
-            .expect("synthetic ZIP fixture bytes write");
+impl Archive {
+    async fn new() -> Self {
+        let test = TestDatabase::create().await.expect("a test database");
+        let root = std::env::temp_dir().join(format!("threads-data-export-{}", Uuid::now_v7()));
+        Self {
+            exports: DataExports::new(test.database.clone(), RawObjectStore::new(&root)),
+            test,
+            root,
+            owner: Uuid::now_v7(),
+        }
     }
-    writer
-        .finish()
-        .expect("synthetic ZIP fixture finalizes")
-        .into_inner()
-}
 
-#[expect(
-    clippy::expect_used,
-    reason = "synthetic in-memory fixture construction cannot receive untrusted I/O"
-)]
-fn deflated_zip(name: &str, bytes: &[u8]) -> Vec<u8> {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = zip::ZipWriter::new(cursor);
-    writer
-        .start_file(
-            name,
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+    async fn end(self) {
+        self.test.cleanup().await.expect("cleanup must drop");
+        let _ = std::fs::remove_dir_all(self.root);
+    }
+
+    async fn receive_for(
+        &self,
+        owner: Uuid,
+        operation_id: Uuid,
+        archive: &[u8],
+    ) -> Result<Uuid, ReceiveError> {
+        let delivery = Delivery {
+            owner,
+            operation_id,
+            sha256: Sha256::digest(archive).into(),
+            byte_size: archive.len() as u64,
+        };
+        self.exports.receive(&delivery, &mut &*archive).await
+    }
+
+    /// Delivers an archive, and returns its operation and its data export.
+    async fn receive(&self, archive: &[u8]) -> (Uuid, Uuid) {
+        let operation = Uuid::now_v7();
+        let run = self
+            .receive_for(self.owner, operation, archive)
+            .await
+            .expect("the archive is received");
+        (operation, run)
+    }
+
+    async fn import(&self) -> Option<ImportEnd> {
+        self.exports.import_next().await.expect("the import runs")
+    }
+
+    /// Delivers and imports an export with `posts`.
+    async fn import_posts(&self, posts: &[Value]) -> (Uuid, Uuid) {
+        let received = self.receive(&export(posts).expect("an export")).await;
+        let end = self.import().await.expect("an import");
+        assert!(!matches!(end, ImportEnd::Failed(_)), "{end:?}");
+        received
+    }
+
+    /// Publishes everything that waits, as if the hours went by.
+    async fn publish_all(&self) {
+        loop {
+            self.sql("update threads_archive.export_runs set next_portion_at = now()")
+                .await;
+            if self
+                .exports
+                .publish_next()
+                .await
+                .expect("a portion")
+                .is_none()
+            {
+                return;
+            }
+        }
+    }
+
+    async fn sql(&self, statement: &'static str) {
+        sqlx::raw_sql(statement)
+            .execute(self.test.database.pool())
+            .await
+            .expect("the statement runs");
+    }
+
+    async fn count(&self, query: &'static str) -> i64 {
+        sqlx::query_scalar(query)
+            .fetch_one(self.test.database.pool())
+            .await
+            .expect("the query runs")
+    }
+
+    /// The payload of every fact about a post, oldest first.
+    async fn facts(&self) -> Vec<Value> {
+        sqlx::query_scalar(
+            "select payload -> 'payload' -> 'source' from threads_archive.outbox \
+             where subject in ('evt.social.source.captured.v1', 'evt.social.source.updated.v1') \
+             order by position",
         )
-        .expect("compressed synthetic ZIP fixture entry starts");
-    writer
-        .write_all(bytes)
-        .expect("compressed synthetic ZIP fixture bytes write");
-    writer
-        .finish()
-        .expect("compressed synthetic ZIP fixture finalizes")
-        .into_inner()
-}
-
-#[test]
-fn inspector_refuses_malformed_utf8_filename() {
-    let archive = malformed_utf8_name(zip_with_entries(&[("entry.json", b"{}")]));
-    let error = inspect_archive(&archive, ExportLimits::default())
-        .expect_err("malformed UTF-8 name must be refused");
-    assert!(matches!(error, ExportError::InvalidZip(_)));
-}
-
-fn malformed_utf8_name(mut bytes: Vec<u8>) -> Vec<u8> {
-    for (signature, flags_offset, name_offset) in [(b"PK\x03\x04", 7, 30), (b"PK\x01\x02", 9, 46)] {
-        let header = bytes
-            .windows(4)
-            .position(|window| window == signature)
-            .expect("synthetic ZIP header exists");
-        *bytes
-            .get_mut(header + flags_offset)
-            .expect("flags byte exists") |= 0x08;
-        *bytes
-            .get_mut(header + name_offset)
-            .expect("filename byte exists") = 0xff;
+        .fetch_all(self.test.database.pool())
+        .await
+        .expect("the outbox reads")
     }
-    bytes
-}
 
-#[test]
-fn inspector_preserves_unflagged_cp437_name() {
-    let archive = without_utf8_flag(zip_with_entries(&[("é.json", b"{}")]));
-    let inventory =
-        inspect_archive(&archive, ExportLimits::default()).expect("valid legacy archive");
-    assert_eq!(inventory.entry_names, vec!["├⌐.json"]);
-}
-
-fn without_utf8_flag(mut bytes: Vec<u8>) -> Vec<u8> {
-    for (signature, flags_offset) in [(b"PK\x03\x04", 7), (b"PK\x01\x02", 9)] {
-        let header = bytes
-            .windows(4)
-            .position(|window| window == signature)
-            .expect("synthetic ZIP header exists");
-        let flags = bytes
-            .get_mut(header + flags_offset)
-            .expect("flags byte exists");
-        assert_eq!(*flags & 0x08, 0x08, "writer marks the UTF-8 name");
-        *flags &= !0x08;
+    async fn last_fact(&self) -> Value {
+        self.facts().await.pop().expect("a fact")
     }
-    bytes
+
+    /// The envelopes of the reports of an operation.
+    async fn reports(&self, operation: Uuid) -> Vec<Value> {
+        sqlx::query_scalar(
+            "select payload from threads_archive.outbox \
+             where subject = $1 and payload -> 'payload' ->> 'operation_id' = $2 order by position",
+        )
+        .bind(REPORTED)
+        .bind(operation.to_string())
+        .fetch_all(self.test.database.pool())
+        .await
+        .expect("the outbox reads")
+    }
+
+    /// The one report of an operation, checked against its contract.
+    async fn report(&self, operation: Uuid) -> Value {
+        let reports = self.reports(operation).await;
+        let [report] = &reports[..] else {
+            panic!("one report, not {reports:?}");
+        };
+        serde_json::from_value::<OperationReported>(report["payload"].clone())
+            .expect("a report")
+            .validate()
+            .expect("a valid report");
+        report.clone()
+    }
+
+    /// Delivers a capture of the post [`CAPTURED_CODE`] at a second after [`SAVED_AT`].
+    async fn capture(&self, second: i64, text: Option<&str>) {
+        let mut command = common::threads_command(Uuid::now_v7());
+        command.tenant_id = Some(TenantRef::of_user(UserId(self.owner)));
+        command
+            .payload
+            .insert("captured_at".to_owned(), at(second).into());
+        if let Some(text) = text {
+            command.payload.insert("text".to_owned(), text.into());
+        }
+        let disposition = nats::processor(
+            &self.test.database,
+            nats::CONSUMER_NAME,
+            BrowserCaptureHandler,
+        )
+        .expect("the consumer builds")
+        .process(&Incoming::new(
+            nats::COMMAND_SUBJECT,
+            command.to_canonical_json().expect("the command serializes"),
+        ))
+        .await;
+        assert_eq!(disposition, Disposition::Done);
+    }
+
+    /// The text that the read routes show for the one post of the owner.
+    async fn shown_text(&self) -> Option<String> {
+        let page = self
+            .test
+            .database
+            .posts_page(self.owner, None, 10)
+            .await
+            .expect("the library reads");
+        assert_eq!(page.items.len(), 1);
+        page.items[0].excerpt.clone()
+    }
 }
 
-#[test]
-fn inspector_honors_validated_unicode_path_extra_field() {
-    for (valid_crc, expected) in [(true, "寿.json"), (false, "├⌐.json")] {
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let mut options = zip::write::FullFileOptions::default();
-        // CRC32 of the original UTF-8 bytes of é.json, before clearing bit 11.
-        let crc = 0x6a38_7172_u32 ^ u32::from(!valid_crc);
-        let mut unicode_path = vec![1];
-        unicode_path.extend_from_slice(&crc.to_le_bytes());
-        unicode_path.extend_from_slice("寿.json".as_bytes());
-        options
-            .add_extra_field(0x7075, unicode_path, true)
-            .expect("Unicode Path extra field");
-        writer
-            .start_file("é.json", options)
-            .expect("synthetic entry");
-        writer.write_all(b"{}").expect("synthetic payload");
-        let archive = without_utf8_flag(writer.finish().expect("synthetic ZIP").into_inner());
-        let actual = inspect_archive(&archive, ExportLimits::default())
-            .expect("valid archive inspects")
-            .entry_names[0]
-            .clone();
+/// An instant some seconds after [`SAVED_AT`].
+fn at(second: i64) -> String {
+    DateTime::<Utc>::from_timestamp(SAVED_AT + second, 0)
+        .expect("an instant")
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+fn post(code: &str, text: &str, second: i64) -> Value {
+    saved_post(code, "Caption", text, SAVED_AT + second)
+}
+
+#[tokio::test]
+async fn an_import_stores_the_posts_and_ends_the_operation() {
+    let archive = Archive::new().await;
+    let (operation, run) = archive
+        .receive(&export(&[post("Cx1", "One", 0), post("Cx2", "", 1)]).expect("an export"))
+        .await;
+    assert_eq!(archive.reports(operation).await, [] as [Value; 0]);
+
+    assert_eq!(archive.import().await, Some(ImportEnd::Completed));
+    assert_eq!(archive.import().await, None);
+
+    let report = archive.report(operation).await;
+    assert_eq!(report["producer"], "ratatoskr-threads");
+    assert_eq!(report["tenant_id"], format!("user:{}", archive.owner));
+    assert_eq!(report["correlation_id"], format!("operation:{operation}"));
+    assert_eq!(report["aggregate_id"], format!("data_export:{run}"));
+    assert_eq!(report.get("causation_id"), None);
+    let payload = &report["payload"];
+    assert_eq!(payload["status"], "succeeded");
+    assert_eq!(payload["results"][0]["result_kind"], "social_export.import");
+    assert_eq!(
+        payload["results"][0]["target"],
+        format!("data_export:{run}")
+    );
+
+    let page = archive
+        .test
+        .database
+        .posts_page(archive.owner, None, 10)
+        .await
+        .expect("the library reads");
+    let mut listed: Vec<_> = page
+        .items
+        .iter()
+        .map(|post| {
+            assert_eq!(post.facts.acquisition.method, "data_export");
+            assert_eq!(post.facts.acquisition.saved_authority, "export_observation");
+            assert_eq!(post.facts.acquisition.data_export_id, Some(run));
+            (post.facts.permalink.as_str(), post.excerpt.as_deref())
+        })
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed,
+        [
+            ("https://www.threads.net/t/Cx1", Some("One")),
+            ("https://www.threads.net/t/Cx2", None),
+        ]
+    );
+    let shown = archive
+        .test
+        .database
+        .data_export(archive.owner, run)
+        .await
+        .expect("the export reads")
+        .expect("the export is there");
+    assert_eq!(shown.state, "completed");
+    assert_eq!(shown.records.expect("the records").posts, 2);
+    assert_eq!(
+        archive
+            .count("select count(*) from threads_archive.export_records where payload::text like '%One%'")
+            .await,
+        0,
+        "the text is only in the library of its owner"
+    );
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn an_archive_that_differs_from_its_declaration_leaves_nothing() {
+    let archive = Archive::new().await;
+    let bytes = export(&[]).expect("an export");
+    let declared = Delivery {
+        owner: archive.owner,
+        operation_id: Uuid::now_v7(),
+        sha256: Sha256::digest(&bytes).into(),
+        byte_size: bytes.len() as u64,
+    };
+    let longer = [&bytes[..], b"x"].concat();
+    let mut changed = bytes.clone();
+    changed[40] ^= 1;
+    for sent in [&longer[..], &bytes[1..], &changed[..], b""] {
+        let error = archive
+            .exports
+            .receive(&declared, &mut &*sent)
+            .await
+            .expect_err("the archive is refused");
+        assert!(matches!(error, ReceiveError::Mismatch), "{error:?}");
+    }
+    assert_eq!(archive.import().await, None);
+    let files: Vec<_> = ["tmp", "sha256"]
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(archive.root.join(folder)).ok())
+        .flatten()
+        .collect();
+    assert!(files.is_empty(), "{files:?}");
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn every_operation_that_brings_an_archive_gets_one_end() {
+    let archive = Archive::new().await;
+    let bytes = export(&[post("Cx1", "One", 0)]).expect("an export");
+    let (first, run) = archive.receive(&bytes).await;
+    let (second, same) = archive.receive(&bytes).await;
+    assert_eq!(run, same);
+    // Edge repeats a delivery whose answer it did not get.
+    let repeated = archive.receive_for(archive.owner, first, &bytes).await;
+    assert_eq!(repeated.expect("a repetition"), run);
+
+    assert_eq!(archive.import().await, Some(ImportEnd::Completed));
+    let (third, same) = archive.receive(&bytes).await;
+    assert_eq!(run, same);
+    let repeated = archive.receive_for(archive.owner, first, &bytes).await;
+    assert_eq!(repeated.expect("a repetition"), run);
+    assert_eq!(archive.import().await, None, "the archive is read once");
+    for operation in [first, second, third] {
+        let report = archive.report(operation).await;
+        assert_eq!(report["payload"]["status"], "succeeded");
         assert_eq!(
-            actual, expected,
-            "only a valid CRC may replace the legacy name"
+            report["payload"]["results"][0]["target"],
+            format!("data_export:{run}")
         );
     }
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn an_operation_brings_one_archive_of_one_owner() {
+    let archive = Archive::new().await;
+    let bytes = export(&[]).expect("an export");
+    let (operation, run) = archive.receive(&bytes).await;
+    let other = export(&[post("Cx1", "One", 0)]).expect("an export");
+    for (owner, sent) in [(archive.owner, &other), (Uuid::now_v7(), &bytes)] {
+        let error = archive
+            .receive_for(owner, operation, sent)
+            .await
+            .expect_err("the operation is taken");
+        assert!(matches!(error, ReceiveError::OperationTaken), "{error:?}");
+    }
+    let of_another_owner = archive
+        .receive_for(Uuid::now_v7(), Uuid::now_v7(), &bytes)
+        .await
+        .expect("the same bytes of another owner");
+    assert_ne!(of_another_owner, run);
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn an_export_with_gaps_ends_with_a_warning() {
+    let archive = Archive::new().await;
+    let mut nameless = post("Cx9", "Lost", 0);
+    nameless["label_values"][0] = json!({"label": "URL", "value": ""});
+    let (operation, run) = archive
+        .receive(
+            &export(&[
+                saved_post("Cx1", "Beschriftung", "Eins", SAVED_AT),
+                nameless,
+            ])
+            .expect("an export"),
+        )
+        .await;
+    assert_eq!(
+        archive.import().await,
+        Some(ImportEnd::CompletedWithWarnings)
+    );
+    let report = archive.report(operation).await;
+    let payload = &report["payload"];
+    assert_eq!(payload["status"], "partially_succeeded");
+    let codes: Vec<_> = payload["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .map(|warning| warning["code"].as_str().expect("a code"))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "threads.data_export.post_not_identified",
+            "threads.data_export.text_not_found"
+        ]
+    );
+    assert_eq!(
+        payload["results"][0]["target"],
+        format!("data_export:{run}")
+    );
+    let shown = archive
+        .test
+        .database
+        .data_export(archive.owner, run)
+        .await
+        .expect("the export reads")
+        .expect("the export is there");
+    assert_eq!(shown.state, "completed_with_warnings");
+    assert_eq!(
+        shown.completeness.expect("a report").warnings,
+        ["post_not_identified", "text_not_found"]
+    );
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "select record_kind from threads_archive.export_records order by record_kind",
+    )
+    .fetch_all(archive.test.database.pool())
+    .await
+    .expect("the records read");
+    assert_eq!(kinds, ["normalized", "unknown_record", "warning"]);
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn an_export_that_gives_nothing_tells_the_user_what_to_do() {
+    let archive = Archive::new().await;
+    let html = zip(&[("threads/saved_threads.html", b"<html>")]).expect("an archive");
+    let part = zip(&[("media/a.jpg", b"x")]).expect("an archive");
+    let broken = zip(&[(SAVED, b"{")]).expect("an archive");
+    for (bytes, refusal, code, advice) in [
+        (html, Refusal::HtmlFormat, "html_format", "JSON"),
+        (part, Refusal::NoSavedPosts, "no_saved_posts", "Saved"),
+        (broken, Refusal::UnknownForm, "unknown_form", "update"),
+        (
+            b"no archive".to_vec(),
+            Refusal::DamagedArchive,
+            "damaged_archive",
+            "again",
+        ),
+    ] {
+        let (operation, run) = archive.receive(&bytes).await;
+        assert_eq!(archive.import().await, Some(ImportEnd::Failed(refusal)));
+        let (again, _) = archive.receive(&bytes).await;
+        assert_eq!(archive.import().await, None, "the same bytes end the same");
+        for operation in [operation, again] {
+            let report = archive.report(operation).await;
+            let payload = &report["payload"];
+            assert_eq!(payload["status"], "failed");
+            assert_eq!(
+                payload["error"]["code"],
+                format!("threads.data_export.{code}")
+            );
+            assert_eq!(payload["error"]["retryable"], false);
+            let message = payload["error"]["message"].as_str().expect("a message");
+            assert!(message.contains(advice), "{message}");
+        }
+        let shown = archive
+            .test
+            .database
+            .data_export(archive.owner, run)
+            .await
+            .expect("the export reads")
+            .expect("the export is there");
+        assert_eq!(
+            (shown.state.as_str(), shown.failure),
+            ("failed", Some(code.to_owned()))
+        );
+    }
+    assert_eq!(
+        archive
+            .count("select count(*) from threads_archive.library_posts")
+            .await,
+        0
+    );
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn a_lost_archive_ends_the_import_and_the_same_file_starts_it_again() {
+    let archive = Archive::new().await;
+    let bytes = export(&[post("Cx1", "One", 0)]).expect("an export");
+    let (lost, run) = archive.receive(&bytes).await;
+    let stored = std::fs::read_dir(archive.root.join("sha256"))
+        .expect("the directory")
+        .next()
+        .expect("the archive")
+        .expect("the archive")
+        .path();
+    std::fs::write(&stored, b"other bytes").expect("the archive is damaged");
+    let failed = Some(ImportEnd::Failed(Refusal::ArchiveLost));
+    assert_eq!(archive.import().await, failed);
+    assert_eq!(archive.report(lost).await["payload"]["status"], "failed");
+
+    let (operation, same) = archive.receive(&bytes).await;
+    assert_eq!(run, same);
+    std::fs::remove_file(&stored).expect("the archive is removed");
+    assert_eq!(archive.import().await, failed);
+    assert_eq!(
+        archive.report(operation).await["payload"]["status"],
+        "failed"
+    );
+
+    let (operation, _) = archive.receive(&bytes).await;
+    assert_eq!(archive.import().await, Some(ImportEnd::Completed));
+    assert_eq!(
+        archive.report(operation).await["payload"]["status"],
+        "succeeded"
+    );
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn an_archive_that_an_older_parser_read_is_read_again() {
+    let archive = Archive::new().await;
+    let bytes = export(&[post("Cx1", "One", 0)]).expect("an export");
+    let (_, run) = archive.receive(&bytes).await;
+    archive.import().await;
+    archive
+        .sql("update threads_archive.export_runs set parser_version = 'older'")
+        .await;
+    let (operation, same) = archive.receive(&bytes).await;
+    assert_eq!(run, same);
+    assert_eq!(archive.reports(operation).await, [] as [Value; 0]);
+    assert_eq!(archive.import().await, Some(ImportEnd::Completed));
+    archive.report(operation).await;
+    assert_eq!(
+        archive
+            .count("select count(*) from threads_archive.export_records")
+            .await,
+        1
+    );
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn the_facts_go_in_portions_with_the_last_saved_first() {
+    let archive = Archive::new().await;
+    let posts: Vec<Value> = (0..25)
+        .map(|n| post(&format!("Cx{n}"), &format!("Text {n}"), n))
+        .collect();
+    archive.import_posts(&posts).await;
+    assert_eq!(archive.facts().await, [] as [Value; 0]);
+
+    let portion = usize::from(PORTION);
+    let next = async || archive.exports.publish_next().await.expect("a portion");
+    assert_eq!(next().await, Some(portion));
+    assert_eq!(next().await, None, "the next portion waits for an hour");
+    // A second export of the same owner waits for the same hour.
+    archive.import_posts(&[post("New1", "New", 100)]).await;
+    assert_eq!(next().await, None);
+
+    let facts = archive.facts().await;
+    assert_eq!(facts.len(), portion);
+    assert_eq!(facts[0]["text"], "Text 24");
+    assert_eq!(facts[0]["external_post_id"], "Cx24");
+    assert_eq!(facts[0]["permalink"], "https://www.threads.net/t/Cx24");
+    assert_eq!(facts[0]["acquisition"], "data_export");
+    assert_eq!(facts[0]["saved_authority"], "export_observation");
+    assert_eq!(facts[0]["upstream_availability"], "available");
+    assert_eq!(facts[0]["raw_blob"]["media_type"], "application/zip");
+    assert_eq!(
+        facts[0]["captured_at"],
+        at(24),
+        "the time of the last save is the time of the export"
+    );
+
+    archive.publish_all().await;
+    let facts = archive.facts().await;
+    assert_eq!(facts.len(), 26);
+    assert_eq!(facts[portion]["text"], "New");
+    // Another export that says nothing new costs nothing.
+    let mut same = posts.clone();
+    same.pop();
+    archive.import_posts(&same).await;
+    archive
+        .sql("update threads_archive.export_runs set next_portion_at = now()")
+        .await;
+    assert_eq!(next().await, None);
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn the_newer_of_two_texts_wins() {
+    let archive = Archive::new().await;
+    archive.capture(10, Some("Shown at 10")).await;
+
+    archive
+        .import_posts(&[post(CAPTURED_CODE, "Exported at 5", 5)])
+        .await;
+    archive.publish_all().await;
+    assert_eq!(archive.shown_text().await.as_deref(), Some("Shown at 10"));
+    assert_eq!(archive.last_fact().await["text"], "Shown at 10");
+
+    archive
+        .import_posts(&[post(CAPTURED_CODE, "Exported at 20", 20)])
+        .await;
+    archive.publish_all().await;
+    assert_eq!(
+        archive.shown_text().await.as_deref(),
+        Some("Exported at 20")
+    );
+    let fact = archive.last_fact().await;
+    assert_eq!(fact["text"], "Exported at 20");
+    assert_eq!(fact["captured_at"], at(20));
+
+    // An older export that comes later changes nothing.
+    archive
+        .import_posts(&[post(CAPTURED_CODE, "Exported at 15", 15)])
+        .await;
+    archive.publish_all().await;
+    assert_eq!(archive.last_fact().await["text"], "Exported at 20");
+
+    // A newer one without the text does not remove it either.
+    archive.import_posts(&[post(CAPTURED_CODE, "", 30)]).await;
+    archive.publish_all().await;
+    assert_eq!(archive.last_fact().await["text"], "Exported at 20");
+
+    archive.capture(40, Some("Shown at 40")).await;
+    assert_eq!(archive.shown_text().await.as_deref(), Some("Shown at 40"));
+    let fact = archive.last_fact().await;
+    assert_eq!(fact["text"], "Shown at 40");
+    assert_eq!(fact["acquisition"], "browser_extension");
+    archive.end().await;
+}
+
+/// Knowledge ignores a fact that is older than the last one, so a text must not come before a link.
+#[tokio::test]
+async fn a_text_is_not_dated_before_what_was_already_said() {
+    let archive = Archive::new().await;
+    archive.capture(50, None).await;
+    assert_eq!(archive.last_fact().await["captured_at"], at(50));
+    archive
+        .import_posts(&[post(CAPTURED_CODE, "Exported at 5", 5)])
+        .await;
+    archive.publish_all().await;
+    let fact = archive.last_fact().await;
+    assert_eq!(fact["text"], "Exported at 5");
+    assert_eq!(fact["captured_at"], at(50));
+    assert_eq!(fact["permalink"], common::PERMALINK);
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn a_text_of_the_official_api_stays() {
+    let archive = Archive::new().await;
+    archive.import_posts(&[post("Own1", "Exported", 5)]).await;
+    archive
+        .sql(
+            "insert into threads_archive.accounts (account_id, user_ref, provider_account_id, \
+             username, connection_status, scopes, connected_at) \
+             select gen_random_uuid(), user_ref, '1', 'author', 'connected', '', now() \
+             from threads_archive.library_posts; \
+             update threads_archive.library_posts set official_text = 'Official', \
+             official_at = '2026-01-01Z', account_id = (select account_id from threads_archive.accounts)",
+        )
+        .await;
+    archive.publish_all().await;
+    assert_eq!(archive.shown_text().await.as_deref(), Some("Official"));
+    assert_eq!(archive.last_fact().await["text"], "Official");
+
+    // The end of the connection leaves the post of the export, also one that still waits.
+    archive.import_posts(&[post("Own1", "Newer", 9)]).await;
+    let account: Uuid = sqlx::query_scalar("select account_id from threads_archive.accounts")
+        .fetch_one(archive.test.database.pool())
+        .await
+        .expect("the account");
+    DeletionStore::new(&archive.test.database)
+        .apply(DeletionRequest {
+            operation_id: Uuid::now_v7(),
+            user_ref: archive.owner,
+            target: DeletionTarget::Connection(account),
+        })
+        .await
+        .expect("the connection ends");
+    assert_eq!(archive.shown_text().await.as_deref(), Some("Newer"));
+    assert_eq!(
+        archive
+            .count("select count(*) from threads_archive.library_posts where publish_due")
+            .await,
+        1
+    );
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn a_link_without_a_text_proves_no_availability() {
+    let archive = Archive::new().await;
+    archive.import_posts(&[post("Cx1", "", 0)]).await;
+    archive.publish_all().await;
+    let fact = archive.last_fact().await;
+    assert_eq!(fact.get("text"), None);
+    assert_eq!(fact["upstream_availability"], "unavailable");
+    assert_eq!(fact["acquisition"], "data_export");
+    archive.end().await;
+}
+
+#[tokio::test]
+async fn an_export_is_never_newer_than_its_receipt() {
+    let archive = Archive::new().await;
+    let received = async || {
+        sqlx::query_scalar::<_, DateTime<Utc>>(
+            "select max(started_at) from threads_archive.export_runs",
+        )
+        .fetch_one(archive.test.database.pool())
+        .await
+        .expect("the receipt")
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+    };
+    // The year 2100, and a record without a time.
+    for (code, saved_at) in [("Cx1", 4_102_444_800), ("Cx2", 0)] {
+        archive
+            .import_posts(&[saved_post(code, "Caption", "Words", saved_at)])
+            .await;
+        archive.publish_all().await;
+        assert_eq!(archive.last_fact().await["captured_at"], received().await);
+    }
+    archive.end().await;
 }

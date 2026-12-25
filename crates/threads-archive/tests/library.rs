@@ -29,7 +29,7 @@ const FILL: &str = "
     insert into threads_archive.library_posts
         (source_id, user_ref, provider_post_id, permalink, collected_at)
     select md5('source' || capture_id::text)::uuid, user_ref,
-           split_part(canonical_url, '/', 6), canonical_url, captured_at
+           split_part(canonical_url, '/', -1), canonical_url, captured_at
     from threads_archive.captures;
     insert into threads_archive.export_runs
         (run_id, user_ref, archive_hash, archive_blob_ref, archive_byte_size, parser_version,

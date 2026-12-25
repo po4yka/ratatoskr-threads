@@ -4,9 +4,8 @@ Required tests:
 
 - The connection of an account, its token, the refresh, a refusal, and the portions of the own posts, against the local fake in `test_support::threads_fake`.
 - Permalink classification/canonicalization and malicious URLs.
-- Post/reply/quote/repost/thread-root normalization, missing nodes, duplicate edges, and cycles.
 - Explicit capture idempotency/provenance, its text, and the end of every operation.
-- Safe Data Export import: schema versions, zip/path/decompression limits, unknown records, duplicates, partial assets.
+- Data Export: the receipt over a real connection, both forms of the list of saved posts, the limits, damaged and foreign archives, the order of texts, the portions, and the end of every operation.
 - Optional publishing/reply idempotency and error/audit matrix.
 - Missing-data versus deletion semantics, privacy deletion, schema initialization, outbox/inbox replay, no-secret/content logging.
 - Planned workspace capture -> Threads -> Knowledge flow.

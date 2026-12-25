@@ -165,6 +165,7 @@ async fn store(
         connection,
         command.canonical_permalink(),
         method.wire_value(),
+        "explicit_user_capture",
     )
     .await?;
     let inserted: Option<(Uuid, Uuid)> = sqlx::query_as(

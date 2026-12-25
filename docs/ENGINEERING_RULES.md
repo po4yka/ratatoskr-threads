@@ -68,7 +68,7 @@ Current behaviour: [`social-source-publishing`](specs/social-source-publishing.m
 - Store the relation to an unavailable parent as unresolved.
 - Knowledge can analyse a conversation. This service owns its provider structure and provenance.
 
-Current behaviour: [`archive-schema`](specs/archive-schema.md#posts-and-relations).
+Current behaviour: no lane records relations ([`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md#relations)).
 
 ## Media
 
@@ -106,10 +106,10 @@ An archive is an untrusted, versioned input. Every import does these steps in or
 
 1. Compute the hash of the archive.
 2. Store the original archive immutably.
-3. Enforce the limits on paths, file count, nesting, decompressed size and compression ratio.
-4. Detect the export version, the schema version and the available categories.
+3. Enforce the limits on file count and decompressed size. Never make a path from a name in the archive.
+4. Decompress only the files that are needed, and detect their form.
 5. Parse into staging state.
-6. Keep unknown sections as raw blobs or references when that is safe.
+6. Name what was not read. The stored archive keeps it.
 7. Normalize only known structures.
 8. Produce counts, warnings, conflicts and a completeness report.
 9. Reconcile idempotently, and delete nothing because a category is absent.

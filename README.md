@@ -1,6 +1,6 @@
 # Ratatoskr Threads
 
-`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. A user can capture a post by its link. A capture keeps the link, the author in it and the time. A capture with the browser extension also keeps the text that the browser showed, which Knowledge analyses. A capture causes no request to Threads or Meta. The import of a Threads Data Export is library code: a user cannot start it, and its entry point waits for a decision of the owner. An operator can connect the Threads account of a user, and the service then reads the own posts of that user through the official API ([`docs/specs/own-account-sync.md`](docs/specs/own-account-sync.md)).
+`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. A user can capture a post by its link. A capture keeps the link, the author in it and the time. A capture with the browser extension also keeps the text that the browser showed, which Knowledge analyses. A capture causes no request to Threads or Meta. A user can also upload a Threads Data Export, and the service imports the saved posts in it. An operator can connect the Threads account of a user, and the service then reads the own posts of that user through the official API ([`docs/specs/own-account-sync.md`](docs/specs/own-account-sync.md)).
 
 > **Status:** implementation plan items 1 through 9 are complete. Item 9 adds complete owner-deletion enumeration and downstream removal facts, and parser-version reprocessing with read-only dry-run fidelity. Not every capability runs in the service yet; see Project status.
 
@@ -58,7 +58,7 @@ Threads page
 - canonical permalinks;
 - the text that the browser extension sends with a capture;
 - user notes and capture provenance;
-- versioned Threads Data Export imports, as library code without an entry point;
+- imports of the saved posts from a Threads Data Export that the user uploads;
 - normalized social-source events;
 - preservation of raw provider records;
 - read routes for the captured, imported and own posts and the data exports of a user ([`docs/specs/read-routes.md`](docs/specs/read-routes.md));
@@ -101,12 +101,12 @@ account_sync_checkpoints
 raw_objects
 posts
 post_revisions
-post_relations
 captures
 social_sources
 social_source_revisions
 social_analysis_links
 export_runs
+export_operations
 export_records
 library_posts
 outbox
@@ -196,28 +196,15 @@ A user upload is never relabeled as an official provider response.
 
 ## Data Export imports
 
-Threads exports are immutable, versioned observations rather than one permanent schema. An
-authenticated caller supplies its `user_ref`; receipt streaming hashes and stores the exact bytes
-before any inspection, bounded to 64 MiB. The run is unique per owner and archive digest, so a
-retry returns the existing receipt rather than replacing raw bytes or creating a second import.
+A user uploads the ZIP file of a Data Export to Platform, whose Edge delivers it to `POST /v1/data-exports`. The service
+stores the exact bytes, answers, and reads the list of saved posts later. It takes the link, the text and the time of
+each saved post, and publishes them in small portions, because each one costs an analysis. The user learns what to do
+when the file is HTML, is one part of several, or has no saved posts.
 
-The current parser accepts the synthetic/redacted `threads-export-v1` layout: a safe ZIP with
-`threads_export.json`, sorted `posts` and directed `relations`. Inspection rejects path traversal,
-absolute/backslash paths, more than 1,000 entries, path depth over 16, cumulative compressed bytes
-over 64 MiB, declared decompressed bytes over 256 MiB, and a ratio above 100:1. Optional extraction
-uses a caller-owned isolated directory and never writes an archive-supplied path outside it.
-
-Each import reads the retained digest-verified blob, persists parser/version/run evidence, creates
-normalized posts and relations transactionally, and publishes Data Export observations with
-`export_observation` authority. Unknown ZIP sections remain linked to the immutable archive in
-`export_records` and make the run `completed_with_warnings`; they are never guessed as a newer
-schema or native Saved state.
-
-The report counts distinct export identities, captured identities that match, export-only
-identities, capture-only comparable identities, and captures lacking a stable identity. It is
-owner-scoped evidence of overlap, not a deletion signal or a claim that the archive is a complete
-native Saved list. A refused archive remains retained and its run is marked `failed` without a
-normalized projection.
+The archive is one observation. It is no claim about the native Saved list of today, and what it leaves out is not
+deleted. The own posts of an export are not read, because the official API gives them better. The structure of the
+list comes from public parsers and is tested with synthetic archives only; a real export was never read.
+[`docs/specs/data-export-import.md`](docs/specs/data-export-import.md) has the rules and the limits.
 
 ## Official account connection
 
@@ -330,7 +317,7 @@ Every operation records acquisition method, authority, parser version, warnings,
 5. Integrate mobile Share Extensions and browser extension.
 6. Connect an official account and keep its token. ✓
 7. Read the own posts of a connected account. ✓ (without replies)
-8. Add safe versioned Data Export imports. ✓ (library)
+8. Add safe versioned Data Export imports. ✓ (the saved posts)
 9. Integrate linked documents with Extractor and analysis with Knowledge.
 
 ## Workspace integration
@@ -341,13 +328,13 @@ Every operation records acquisition method, authority, parser version, warnings,
 
 Implementation plan items 1 through 9 exist: the service owns schema/provenance, explicit capture
 with the text of the browser extension, social-source publication, the connection of an official account,
-the reading of its own posts, safe raw-first Data Export reconciliation,
+the reading of its own posts, the import of the saved posts of a Data Export,
 privacy deletion and parser reprocessing.
 
 The service binary runs the capture consumer, the outbox relay, the deletion-acknowledgement
-consumer and, when a Threads app is configured, the reader of the own posts, and serves the read routes on the product listener. The operator
+consumer and, when a Threads app is configured, the reader of the own posts, and serves the read routes on the product listener. When
+`RATATOSKR__STORAGE__RAW_OBJECT_ROOT` is set, it also receives and imports Data Exports. The operator
 command `reprocess-export` runs parser
-reprocessing, and `connect` and `disconnect` change the connection of an account. No test calls the real API. Data Export receipt and import,
-privacy deletion and Knowledge completion linkage are tested library capabilities
-that nothing in the service starts yet. The entry point of the Data Export import waits for a
-decision of the owner, so `/v1/threads/data-exports` answers an empty list until then. Provider writes (item 10) remain planned.
+reprocessing, and `connect` and `disconnect` change the connection of an account. No test calls the real API.
+Privacy deletion and Knowledge completion linkage are tested library capabilities
+that nothing in the service starts yet. Provider writes (item 10) remain planned.

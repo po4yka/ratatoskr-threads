@@ -127,7 +127,7 @@ async fn the_service_reads_and_shows_the_post(
         .header("x-ratatoskr-user-id", user.to_string())
         .body(Body::empty())
         .expect("a request");
-    let answer = product_router(test.database.clone())
+    let answer = product_router(test.database.clone(), None)
         .oneshot(request)
         .await
         .expect("an answer");

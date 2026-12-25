@@ -15,7 +15,7 @@
       "excerpt": "A post as the browser of the user showed it",
       "media": [],
       "permalink": "https://www.threads.net/@author/post/Example1",
-      "source_id": "a5c3263e-ba1b-53a7-8810-f2552709986f"
+      "source_id": "30555dad-cda3-5494-9748-e8f23f0888a7"
     },
     {
       "acquisition": {
@@ -23,7 +23,7 @@
         "method": "data_export",
         "saved_authority": "export_observation"
       },
-      "author": "author",
+      "author": null,
       "availability": {
         "observed_at": null,
         "state": "unknown"
@@ -31,8 +31,8 @@
       "collected_at": "2026-08-17T05:30:00Z",
       "excerpt": "A short reply about composition",
       "media": [],
-      "permalink": "https://www.threads.net/@author/post/Example2",
-      "source_id": "4b83aedb-b22e-53ce-8d85-e799accf8a15"
+      "permalink": "https://www.threads.net/t/Example2",
+      "source_id": "3a28d596-42b6-5c6d-9ab7-d4cccbb9bc2d"
     }
   ],
   "next_cursor": null

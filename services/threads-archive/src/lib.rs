@@ -8,7 +8,8 @@
 //!   boot sequence and its prober, read by every readiness request.
 //! - [`admin_router`] — liveness, readiness, metrics and version, on the
 //!   operator listener only.
-//! - [`product_router`] — the read routes, on the product listener only.
+//! - [`product_router`] — the read routes and the receipt of Data Exports, on the product
+//!   listener only.
 //!
 //! Every admin response carries `Cache-Control: no-store`: a cached "ready"
 //! is a routing decision made from stale data.
@@ -29,6 +30,7 @@ use serde::Serialize;
 /// The operator commands that connect a Threads account and end its connection.
 pub mod connection;
 mod read_api;
+mod receipt;
 
 pub use read_api::product_router;
 

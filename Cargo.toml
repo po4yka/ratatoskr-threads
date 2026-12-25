@@ -80,11 +80,11 @@ uuid = { version = "1.30.0", features = ["v5", "v7"] }
 
 # ---- serialization and errors ----
 serde      = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror  = "2.0.22"
 sha2       = "0.11.3"
-oem_cp = { version = "2.1.2", default-features = false }
-zip        = { version = "9.10.1", default-features = false, features = ["deflate"] }
+# Exactly this version, because the reader that keeps no index of the entries in memory is in `zip::unstable`.
+zip        = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code                   = "forbid"

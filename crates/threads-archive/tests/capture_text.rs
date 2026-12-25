@@ -3,6 +3,7 @@
 #![allow(
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::panic,
     reason = "the disposable database is the integration contract"
 )]
 
@@ -547,4 +548,81 @@ fn a_command_shows_no_text_in_its_debug_form() {
     let parsed = BrowserCaptureCommand::parse(&command).expect("a command");
     assert_eq!(parsed.text(), Some("SECRET"));
     assert!(!format!("{parsed:?}").contains("SECRET"));
+}
+
+/// The library identity, the permalink and the author of the one post of the owner.
+async fn listed(archive: &Archive) -> (Uuid, String, Option<String>) {
+    let page = archive
+        .test
+        .database
+        .posts_page(archive.owner, None, 10)
+        .await
+        .expect("the library reads");
+    let [post] = &page.items[..] else {
+        panic!("one post, not {}", page.items.len());
+    };
+    (
+        post.facts.source_id,
+        post.facts.permalink.clone(),
+        post.facts.author.clone(),
+    )
+}
+
+#[tokio::test]
+async fn both_forms_of_an_address_are_one_post_and_the_full_one_stays() {
+    const SHORT: &str = "https://www.threads.net/t/AbCd1";
+    let archive = Archive::new().await;
+    let link = |second, address: &str| {
+        let mut command = archive.command(second, Some("Words"));
+        command
+            .payload
+            .insert("original_permalink".to_owned(), address.into());
+        command
+    };
+
+    archive
+        .deliver(&link(1, "https://www.threads.com/t/AbCd1?xmt=a"))
+        .await;
+    let (source, permalink, author) = listed(&archive).await;
+    assert_eq!((permalink.as_str(), author), (SHORT, None));
+    assert_eq!(archive.last_fact().await["source"]["permalink"], SHORT);
+
+    archive.deliver(&link(2, common::PERMALINK)).await;
+    let named = (
+        source,
+        common::PERMALINK.to_owned(),
+        Some("author".to_owned()),
+    );
+    assert_eq!(listed(&archive).await, named);
+    let fact = archive.last_fact().await;
+    assert_eq!(fact["source"]["permalink"], common::PERMALINK);
+    assert_eq!(fact["source"]["social_source_id"], source.to_string());
+
+    archive.deliver(&link(3, SHORT)).await;
+    assert_eq!(listed(&archive).await, named);
+    assert_eq!(
+        archive.last_fact().await["source"]["permalink"],
+        common::PERMALINK
+    );
+    archive.test.cleanup().await.expect("cleanup must drop");
+}
+
+#[tokio::test]
+async fn an_address_that_another_owner_gave_does_not_reach_this_one() {
+    let archive = Archive::new().await;
+    let mut other = archive.command(1, None);
+    other.tenant_id = Some(TenantRef::of_user(UserId(Uuid::now_v7())));
+    archive.deliver(&other).await;
+
+    let mut command = archive.command(2, None);
+    command.payload.insert(
+        "original_permalink".to_owned(),
+        "https://www.threads.net/t/AbCd1".into(),
+    );
+    archive.deliver(&command).await;
+    assert_eq!(
+        archive.last_fact().await["source"]["permalink"],
+        "https://www.threads.net/t/AbCd1"
+    );
+    archive.test.cleanup().await.expect("cleanup must drop");
 }

@@ -26,11 +26,13 @@ Re-review for messaging, broad follower graph, automated publishing, private med
   of the shared post record.
 - Privacy operations bind owner and target under lock, keep audit content-free, erase ciphertext and
   content-bearing projections, and prevent late Knowledge completion from resurrection.
+- A Data Export is hostile input. Its size and digest are checked while it arrives. Nothing is extracted, no name in it
+  becomes a path, and one kind of file is decompressed into a bounded buffer.
 - No cookie, private endpoint, or browser session of the service is used.
 - Export reprocessing verifies retained hash/length and exact parser; dry-run cannot write. Reports
   exclude bodies, notes, credentials, raw bytes, and private filesystem paths.
 
-Residual risk: synthetic/redacted archives may not cover a future real export layout. Rollout keeps
+Residual risk: the structure of an export comes from public parsers, and the synthetic archives may not cover a real one. Rollout keeps
 apply disabled until authorized real-export review; rollback disables workers/apply while retaining
 privacy facts, audit, and raw evidence required by policy. This tooling never changes database
 schema versions and is not a database migration path.
