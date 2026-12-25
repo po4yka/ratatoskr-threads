@@ -38,9 +38,11 @@ fn the_unit_runs_the_binary_with_the_shipped_configuration() {
         values(&unit, "ExecStartPre"),
         [binary.as_str(), "check-config"]
     );
-    assert!(
-        values(&unit, "ReadWritePaths").is_empty(),
-        "the service writes no file"
+    let root = values(&example, "RATATOSKR__STORAGE__RAW_OBJECT_ROOT").concat();
+    assert_eq!(
+        values(&unit, "ReadWritePaths"),
+        [format!("-{root}")],
+        "the service writes only its raw evidence"
     );
     assert_eq!(
         values(&unit, "ReadOnlyPaths"),

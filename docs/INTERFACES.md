@@ -4,11 +4,11 @@
 
 Read routes for one user on the product listener: [`read-routes`](specs/read-routes.md).
 
-OAuth connect/callback/refresh/revoke, capability refresh, own-content sync, explicit capture, Data Export import, optional publish/reply, privacy/delete, and operation commands. The product offers neither the account commands nor the own-content sync, and no route or command starts them. No route or command starts the Data Export import either; its entry point waits for a decision of the owner.
+The operator commands [`connect` and `disconnect`](specs/official-oauth.md#commands), explicit capture, Data Export import, optional publish/reply, privacy/delete, and operation commands. No route or command starts the Data Export import; its entry point waits for a decision of the owner.
 
 ## Outbound
 
-Account/capability/post/relation/capture/export/social-source/upstream-status/write-result events, Knowledge triggers, and safe progress/results.
+Social-source facts, operation reports, and one notification: the connection of an account [needs a new grant](specs/official-oauth.md#when-a-new-grant-is-needed).
 
 ## Rules
 

@@ -26,9 +26,9 @@ use axum::routing::get;
 use ratatoskr_service_runtime::{ComponentState, Readiness};
 use serde::Serialize;
 
+/// The operator commands that connect a Threads account and end its connection.
+pub mod connection;
 mod read_api;
-/// Periodic own-account synchronization scheduling primitives.
-pub mod scheduler;
 
 pub use read_api::product_router;
 

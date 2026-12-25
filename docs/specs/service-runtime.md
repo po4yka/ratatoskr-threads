@@ -9,6 +9,7 @@ and stops. Every capability in the binary runs inside this contract.
   levels. An unknown key under the prefix is an error that names the key.
 - Two required values have no default. The configuration is invalid without `RATATOSKR__BUS__URL`. `check-config` accepts a missing
   `RATATOSKR__STORAGE__DATABASE_URL`, but the service refuses to start without it and exits 1.
+- The keys of the [Threads app](official-oauth.md#configuration) are optional and belong together.
 - A limit, such as the number of database connections, must be a positive integer.
 - The operator listener defaults to `127.0.0.1:9084`. The product listener, which carries the
   [read routes](read-routes.md), defaults to `127.0.0.1:8101` (`RATATOSKR__API__LISTEN_ADDRESS`). An address
@@ -51,6 +52,7 @@ error envelope.
 | `bus` | the first connection to the broker | `starting`, `disconnected`, `stopped` |
 | `outbox` | the relay | `starting`, `restarting`, `stopped`, `publish_failed` |
 | `outbox_upkeep` | the task that queues removals again and deletes old rows | `starting`, `restarting`, `stopped` |
+| `own_posts` | the task that reads the [own posts](own-account-sync.md), when an app is configured | `starting`, `restarting`, `stopped` |
 | `threads_browser_capture`, `ratatoskr_threads_deletion_acks` | the consumer of the durable with that name | `starting`, `restarting`, `stopped`, `message_overdue` |
 
 - The checks `outbox`, `threads_browser_capture` and `ratatoskr_threads_deletion_acks` appear with the first

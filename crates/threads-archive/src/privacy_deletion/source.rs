@@ -62,13 +62,14 @@ pub(super) async fn remove_unheld(
 }
 
 /// Whether the post stays with its owner after the deletion of the capture, its text was published,
-/// and no other capture and no data export of the owner has that text.
+/// and no other capture, no data export and no account of the owner has that text.
 pub(super) async fn only_place_of_its_text(
     connection: &mut PgConnection,
     capture_id: Uuid,
 ) -> Result<bool, PrivacyDeletionError> {
     let only: Option<bool> = sqlx::query_scalar(
-        "select listed.export_text is distinct from target.post_text and not exists ( \
+        "select listed.export_text is distinct from target.post_text \
+           and listed.official_text is distinct from target.post_text and not exists ( \
            select 1 from threads_archive.captures other \
            where other.user_ref = target.user_ref and other.capture_id <> target.capture_id \
              and split_part(other.canonical_url, '/', 6) = listed.provider_post_id \
@@ -90,7 +91,34 @@ pub(super) async fn only_place_of_its_text(
     Ok(only == Some(true))
 }
 
-/// Takes the text of a deleted capture out of a source that stays. Knowledge holds that text too,
+/// The posts whose published text came from the account alone, and which stay because a capture or a
+/// data export holds them.
+pub(super) async fn with_an_official_text_alone(
+    connection: &mut PgConnection,
+    account_id: Uuid,
+) -> Result<Vec<Uuid>, PrivacyDeletionError> {
+    sqlx::query_scalar(
+        "select post_id from threads_archive.library_posts listed \
+         join threads_archive.posts using (provider_post_id) \
+         join threads_archive.social_sources source using (user_ref, post_id) \
+         where listed.account_id = $1 and listed.export_text is distinct from listed.official_text \
+           and not exists ( \
+             select 1 from threads_archive.captures \
+             where user_ref = listed.user_ref and post_text = listed.official_text \
+               and split_part(canonical_url, '/', 6) = listed.provider_post_id) \
+           and exists ( \
+             select 1 from threads_archive.social_source_revisions \
+             where social_source_id = source.social_source_id \
+               and snapshot ->> 'text' = listed.official_text) \
+         order by post_id",
+    )
+    .bind(account_id)
+    .fetch_all(connection)
+    .await
+    .map_err(|error| PersistenceError::Query(error).into())
+}
+
+/// Takes a deleted text out of a source that stays. Knowledge holds that text too,
 /// so it has to forget the source and learn it again from what is left.
 pub(super) async fn forget_text(
     connection: &mut PgConnection,

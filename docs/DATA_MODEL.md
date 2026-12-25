@@ -2,12 +2,12 @@
 
 ## Owned schema: `threads_archive.*`
 
-- `accounts`, encrypted credentials, scopes, capabilities, expiry/status.
-- `posts`, shared between owners: canonical permalinks, and the text and revisions of the official API.
+- `accounts` with their status, and `credentials` with the encrypted token and its expiry.
+- `posts`, shared between owners: canonical permalinks and the revisions of the raw answers. They hold no text.
 - `post_relations` with type, direction, source/target provider ID, resolution status.
 - `captures`, acquisition, saved authority, captured time, the text that the browser showed, notes.
 - `export_runs` and `export_records`: schema/parser version, archive hash/blob, import runs, warnings, unknown records.
-- `library_posts`: each captured or imported post of an owner once, with the evidence of that owner; the read routes list it.
+- `library_posts`: each captured, imported or own post of an owner once, with the evidence of that owner; the read routes list it.
 - `credential_audit`, outbox/inbox. Publishing audits arrive with provider writes.
 
 ## Constraints

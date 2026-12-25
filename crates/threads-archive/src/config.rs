@@ -20,6 +20,11 @@ use crate::removal_acknowledgement::ResendPolicy;
 const ENV_PREFIX: &str = "RATATOSKR__";
 const RESEND_AFTER_KEY: &str = "RATATOSKR__TOMBSTONE__RESEND_AFTER_SECONDS";
 const RESEND_CAP_KEY: &str = "RATATOSKR__TOMBSTONE__RESEND_CAP_SECONDS";
+const RAW_OBJECT_ROOT_KEY: &str = "RATATOSKR__STORAGE__RAW_OBJECT_ROOT";
+const APP_ID_KEY: &str = "RATATOSKR__THREADS_APP__APP_ID";
+const APP_SECRET_PATH_KEY: &str = "RATATOSKR__THREADS_APP__APP_SECRET_PATH";
+const REDIRECT_URI_KEY: &str = "RATATOSKR__THREADS_APP__REDIRECT_URI";
+const TOKEN_KEY_PATH_KEY: &str = "RATATOSKR__THREADS_APP__TOKEN_KEY_PATH";
 
 /// Process configuration with finite built-in limits.
 #[derive(Debug, Clone, Serialize)]
@@ -32,12 +37,27 @@ pub struct Config {
     pub storage: StorageConfig,
     /// NATS configuration for provider-command consumption.
     pub bus: BusConfig,
+    /// The registered app of the official Threads API. Without it no account can be connected.
+    pub threads_app: ThreadsAppConfig,
     /// How long a removal fact waits for Knowledge's acknowledgement before it is published again.
     pub tombstone: TombstoneConfig,
     /// Telemetry pipeline configuration.
     pub telemetry: TelemetryConfig,
     /// Resource and shutdown limits.
     pub limits: Limits,
+}
+
+/// The registered app of the official Threads API: all four values, or none of them.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ThreadsAppConfig {
+    /// The identifier of the app.
+    pub app_id: Option<String>,
+    /// The file with the secret of the app. Only the command `connect` reads it.
+    pub app_secret_path: Option<PathBuf>,
+    /// The registered address to which the browser is sent back. Nothing has to listen there.
+    pub redirect_uri: Option<String>,
+    /// The file with the key that seals the stored tokens: 64 hexadecimal digits.
+    pub token_key_path: Option<PathBuf>,
 }
 
 /// The resend schedule of an unacknowledged `social.source.removed.v1` fact (XR-021
@@ -93,6 +113,8 @@ pub struct StorageConfig {
     /// source tree.
     #[serde(skip_serializing)]
     pub database_url: Option<SecretString>,
+    /// The directory of the raw evidence: the answers of the official API.
+    pub raw_object_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for StorageConfig {
@@ -100,6 +122,7 @@ impl std::fmt::Debug for StorageConfig {
         formatter
             .debug_struct("StorageConfig")
             .field("database_url", &"[REDACTED]")
+            .field("raw_object_root", &self.raw_object_root)
             .finish()
     }
 }
@@ -217,6 +240,8 @@ impl Config {
             });
         }
 
+        violations.extend(missing_app_keys(&config, &violations));
+
         // The cap is only compared when both keys were accepted, so one bad value is reported once.
         let tombstone = &config.tombstone;
         if tombstone.resend_cap_seconds < tombstone.resend_after_seconds
@@ -283,6 +308,17 @@ fn apply_entry(config: &mut Config, key: &str, value: &str, violations: &mut Vec
                 violations.push(refused("must be an absolute path to a readable nkey seed"));
             }
         }
+        RAW_OBJECT_ROOT_KEY => match absolute(value) {
+            Some(path) => config.storage.raw_object_root = Some(path),
+            None => violations.push(refused("must be an absolute path to a directory")),
+        },
+        APP_ID_KEY | APP_SECRET_PATH_KEY | REDIRECT_URI_KEY | TOKEN_KEY_PATH_KEY => {
+            violations.extend(
+                set_app_entry(&mut config.threads_app, key, value)
+                    .err()
+                    .map(refused),
+            );
+        }
         RESEND_AFTER_KEY => match parse_in_range(value, 30, 86_400) {
             Ok(parsed) => config.tombstone.resend_after_seconds = parsed,
             Err(()) => violations.push(refused("must be between 30 and 86400 seconds")),
@@ -312,6 +348,67 @@ fn apply_entry(config: &mut Config, key: &str, value: &str, violations: &mut Vec
         },
         _ => violations.push(refused("is not recognized")),
     }
+}
+
+fn set_app_entry(app: &mut ThreadsAppConfig, key: &str, value: &str) -> Result<(), &'static str> {
+    const FILE: &str = "must be an absolute path to a readable file";
+    match key {
+        APP_ID_KEY => {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("must be the numeric identifier of the app");
+            }
+            app.app_id = Some(value.to_owned());
+        }
+        REDIRECT_URI_KEY => {
+            if !valid_redirect(value) {
+                return Err("must be an https:// address without a query, a fragment or a user");
+            }
+            app.redirect_uri = Some(value.to_owned());
+        }
+        APP_SECRET_PATH_KEY => app.app_secret_path = Some(absolute(value).ok_or(FILE)?),
+        _ => app.token_key_path = Some(absolute(value).ok_or(FILE)?),
+    }
+    Ok(())
+}
+
+/// Every key that the app still needs once one of its keys is set. A key whose value was refused is
+/// reported once, by its own rule.
+fn missing_app_keys(config: &Config, found: &[Violation]) -> Vec<Violation> {
+    let app = &config.threads_app;
+    let set = [
+        (APP_ID_KEY, app.app_id.is_some()),
+        (APP_SECRET_PATH_KEY, app.app_secret_path.is_some()),
+        (REDIRECT_URI_KEY, app.redirect_uri.is_some()),
+        (TOKEN_KEY_PATH_KEY, app.token_key_path.is_some()),
+    ];
+    if set.iter().all(|(_, set)| !set) {
+        return Vec::new();
+    }
+    set.into_iter()
+        .chain([(
+            RAW_OBJECT_ROOT_KEY,
+            config.storage.raw_object_root.is_some(),
+        )])
+        .filter(|(key, set)| !set && !found.iter().any(|violation| violation.key == *key))
+        .map(|(key, _)| Violation {
+            key: key.to_owned(),
+            rule: "is required once a key of the Threads app is set",
+        })
+        .collect()
+}
+
+fn absolute(value: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(value)).filter(|path| path.is_absolute())
+}
+
+fn valid_redirect(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
 }
 
 fn valid_bus_url(value: &str) -> bool {
@@ -350,7 +447,11 @@ impl Default for Config {
             api: ApiConfig {
                 listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8101),
             },
-            storage: StorageConfig { database_url: None },
+            storage: StorageConfig {
+                database_url: None,
+                raw_object_root: None,
+            },
+            threads_app: ThreadsAppConfig::default(),
             bus: BusConfig {
                 url: String::new(),
                 nkey_seed_path: None,

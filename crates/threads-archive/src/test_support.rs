@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 use crate::{Database, PersistenceError};
 
+/// A local fake of the official Threads API.
+pub mod threads_fake;
+
 /// How many connections one test may hold. The suite runs several test
 /// binaries at once and each test owns a database, so larger pools exhaust
 /// the server's connection budget before they make anything faster.

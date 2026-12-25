@@ -2,7 +2,7 @@
 
 Required tests:
 
-- OAuth binding, credentials, refresh/revoke, scopes, capability drift, and write consent.
+- The connection of an account, its token, the refresh, a refusal, and the portions of the own posts, against the local fake in `test_support::threads_fake`.
 - Permalink classification/canonicalization and malicious URLs.
 - Post/reply/quote/repost/thread-root normalization, missing nodes, duplicate edges, and cycles.
 - Explicit capture idempotency/provenance, its text, and the end of every operation.

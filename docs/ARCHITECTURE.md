@@ -8,7 +8,7 @@
 
 The service has two separate acquisition lanes:
 
-1. **Official account lane** — user-authorized account identity, own posts/replies, and other explicitly granted capabilities. The product does not offer it: the code exists and nothing starts it.
+1. **Official account lane** — the identity and the own posts of an account that an operator connected for a user.
 2. **Explicit capture lane** — user-initiated preservation of a public Threads post through mobile, browser, Telegram, or another Ratatoskr client.
 
 A local capture records a Ratatoskr save. It does not claim authoritative membership in the native Threads Saved list unless an official API later provides that state.
@@ -117,7 +117,7 @@ saved_authority:
   LegacyObservation
 ```
 
-`AuthoritativePlatformState` covers only the connected account's own posts and replies. It says nothing about native Saved state unless a future supported API explicitly exposes that state, and it is not inferred from a capture URL or export category name.
+`AuthoritativePlatformState` covers only the own posts of the connected account. It says nothing about native Saved state unless a future supported API explicitly exposes that state, and it is not inferred from a capture URL or export category name.
 
 ### 5.1. Capture meaning
 
@@ -136,70 +136,38 @@ It does not prove:
 
 ## 6. Official account lane
 
-The product does not offer this lane. Capture by link is what it offers. The entry point of the Data Export import waits for a decision of the owner. This section describes the code, which nothing in the service starts.
-
-### 6.1. Capability model
-
-The service records capabilities actually available for a connected account/application.
-
-Potential capability families:
-
-```text
-account identity
-own post listing
-own replies
-mentions/interactions
-publishing
-insights
-```
-
-Features are enabled through recorded capabilities, not plan names or hard-coded assumptions.
-
-### 6.2. OAuth architecture
-
-Platform can host the public callback facade, while Threads owns:
-
-- one-time authorization intent;
-- state, nonce, expiry, and internal-user binding;
-- provider code exchange;
-- encrypted credential storage and refresh;
-- granted scopes and capability projection;
-- revocation and reauthorization state.
+An operator connects the account of a user with a command, and the service reads the own posts. The behaviour is in
+[`official-oauth`](specs/official-oauth.md) and [`own-account-sync`](specs/own-account-sync.md). The entry point of
+the Data Export import waits for a decision of the owner.
 
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant P as Platform
-    participant T as Threads service
-    participant API as Provider authorization
+    participant O as Operator
+    participant C as connect command
+    participant B as Browser
+    participant API as Threads
 
-    C->>P: Connect Threads
-    P->>T: Create connection intent
-    T-->>P: Authorization URL and intent ID
-    P-->>C: Redirect
-    C->>API: Authorize
-    API->>P: Callback
-    P->>T: Relay code and one-time intent
-    T->>T: Validate state, expiry, user, audience
-    T->>API: Exchange code
-    T->>T: Encrypt credentials and record capabilities
-    T-->>P: Connection result
+    O->>C: connect <user-uuid>
+    C-->>O: Authorization address with a fresh state
+    O->>B: Open the address
+    B->>API: Allow threads_basic
+    API-->>B: Redirect with code and state
+    O->>C: Paste the whole address
+    C->>C: Compare address and state
+    C->>API: Exchange the code, then the token
+    C->>API: Ask who the account is
+    C->>C: Encrypt and store the token
+    C-->>O: Connected @name
 ```
-
-### 6.3. Account synchronization
-
-Account sync observes own posts and relations available through the API.
 
 Rules:
 
-- stable provider IDs are primary external identity;
-- handle/display names are mutable observations;
-- provider timestamps are preserved separately from local observations;
-- pagination checkpoints are explicit;
-- partial listings do not prove removal;
-- a provider capability loss is distinct from post deletion.
-- a missing own-content capability is a no-op, not a failed or fabricated sync;
-- an official observation can raise only its matching own post/reply to `authoritative_platform_state` and never proves native Saved membership.
+- the code in the permalink is the identity of a post, so a capture, an export and the API meet in one source;
+- a handle can change, and a stored permalink does not follow it;
+- a listing without a post does not prove its removal;
+- a lost permission is distinct from the deletion of a post;
+- an official observation raises only the own post to `authoritative_platform_state` and never proves native Saved
+  membership.
 
 ## 7. Threads post model
 
@@ -499,7 +467,7 @@ An unavailable capture can still be a successfully archived intent with warnings
 
 - No password, cookie, hidden endpoint, or browser-session automation.
 - Credentials are encrypted and service-local.
-- OAuth state and callback user binding are one-time and validated.
+- The OAuth state is random, lives in one process and is compared before the code is used.
 - URLs, embeds, media, and archives are hostile input.
 - Private content access is checked against the owning user/account.
 - Active HTML is not executed during import.

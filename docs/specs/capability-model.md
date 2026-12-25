@@ -13,17 +13,15 @@ table with the reasons is in [`CAPABILITY_MATRIX.md`](../CAPABILITY_MATRIX.md).
 | `DataExport` | `Supported` | `data_export` | `export_observation` |
 | `LegacyImport` | `Planned` | `legacy_import` | `legacy_observation` |
 
-- `Supported` speaks of the code. The product offers `ExplicitCapture`. A user cannot
-  start `DataExport`, whose entry point waits for a decision of the owner, and the product does not offer
-  `OwnAccountSync`.
+- `Supported` speaks of the code. The product offers `ExplicitCapture`, and `OwnAccountSync` for the
+  [own posts](own-account-sync.md) of a user whose account an operator connected. A user cannot start
+  `DataExport`, whose entry point waits for a decision of the owner.
 - `PublicResolution` stays in the table because the contract has its method. The owner decided that a capture
   asks the provider nothing, so no lane uses it.
 - These five modes are the complete set. A lookup answers for each one with `Supported`, `Planned` or
   `NotSupported`.
 - A mode stays `Planned` until its lane exists, and a reviewed test changes with the status.
 - No lookup or conversion raises a record above the ceiling of its mode.
-- Account discovery reads this table. It reports an unsupported entry as unavailable, whatever scope the
-  provider granted, and it never starts a synchronization.
 
 ## Native Saved list
 

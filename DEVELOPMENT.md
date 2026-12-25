@@ -102,7 +102,7 @@ migration tooling.
 
 ## Workflow
 
-1. Verify the capability exists for the connected account type and current granted scopes.
+1. Check a call of the official API, its fields and its permission against the documentation of Meta.
 2. Record acquisition method and saved authority explicitly.
 3. Ask the provider nothing for a capture.
 4. Store raw export/capture evidence before normalization and preserve unknown records.

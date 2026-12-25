@@ -158,8 +158,8 @@ async fn a_connection_deletion_keeps_every_removal_it_queued_unacknowledged() {
     let account_id = Uuid::now_v7();
     sqlx::query(
         "insert into threads_archive.accounts \
-         (account_id, user_ref, provider_account_id, username, account_type, connection_status, \
-          scopes, connected_at) values ($1, $2, $3, 'redacted', 'personal', 'connected', \
+         (account_id, user_ref, provider_account_id, username, connection_status, \
+          scopes, connected_at) values ($1, $2, $3, 'redacted', 'connected', \
           'threads_basic', now())",
     )
     .bind(account_id)
@@ -174,12 +174,11 @@ async fn a_connection_deletion_keeps_every_removal_it_queued_unacknowledged() {
         let post_id = Uuid::now_v7();
         sqlx::query(
             "insert into threads_archive.posts \
-             (post_id, account_id, provider_post_id, permalink, post_kind, acquisition_method, \
-              saved_authority, upstream_status) values ($1, $2, $3, $4, 'post', 'official_api', \
+             (post_id, provider_post_id, permalink, post_kind, acquisition_method, \
+              saved_authority, upstream_status) values ($1, $2, $3, 'post', 'official_api', \
               'authoritative_platform_state', 'active')",
         )
         .bind(post_id)
-        .bind(account_id)
         .bind(format!("connection-{index}"))
         .bind(format!(
             "https://www.threads.net/@safe/post/connection-{index}"
@@ -187,6 +186,7 @@ async fn a_connection_deletion_keeps_every_removal_it_queued_unacknowledged() {
         .execute(pool)
         .await
         .expect("the post stores");
+        list_own_post(pool, owner, account_id, post_id).await;
         sqlx::query(
             "insert into threads_archive.social_sources \
              (social_source_id, user_ref, post_id, first_capture_id) values ($1, $2, $3, null)",
@@ -212,4 +212,21 @@ async fn a_connection_deletion_keeps_every_removal_it_queued_unacknowledged() {
         assert!(!published && !acknowledged, "queued and unacknowledged");
     }
     test.cleanup().await.expect("cleanup must drop");
+}
+
+/// Lists a stored post as one that the account of `owner` published.
+async fn list_own_post(pool: &sqlx::PgPool, owner: Uuid, account_id: Uuid, post_id: Uuid) {
+    sqlx::query(
+        "insert into threads_archive.library_posts \
+         (source_id, user_ref, provider_post_id, permalink, collected_at, account_id, \
+          official_text, official_at) \
+         select gen_random_uuid(), $1, provider_post_id, permalink, now(), $2, 'Own words', now() \
+         from threads_archive.posts where post_id = $3",
+    )
+    .bind(owner)
+    .bind(account_id)
+    .bind(post_id)
+    .execute(pool)
+    .await
+    .expect("the own post is listed");
 }

@@ -7,7 +7,7 @@ result links back to the exact version that Knowledge analysed.
 
 - The first published version of a post for an owner is one `social.source.captured.v1`. Each later fact about
   it is a `social.source.updated.v1`.
-- A capture, an official own-account observation and a completed Data Export observation of the owner publish.
+- A capture, an [own post](own-account-sync.md) that the official API listed and a completed Data Export observation of the owner publish.
 - When an operation waits and a text is known, a fact is always published, also when nothing changed: Knowledge
   ends the operation with the analysis that exists. Otherwise an unchanged state publishes nothing.
 - A state is unchanged when the last fact says the same about the post. The capture time and the raw reference
@@ -29,7 +29,7 @@ connected never reaches the fact.
 
 | Text | Wins when |
 |---|---|
-| Official API | the post belongs to the connected account of the owner |
+| Official API | the API gave a text for the post of an account of the owner |
 | Data Export | there is no text of the official API |
 | Browser | there is no text of the provider. The newest `captured_at` wins, and an older one is history |
 
@@ -85,7 +85,8 @@ The library stores the link; no consumer in the service reads `knowledge.analysi
 ## Outbox relay
 
 - The relay publishes `platform.operation.reported.v1`, `social.source.captured.v1`,
-  `social.source.updated.v1` and `social.source.removed.v1` to `evt.` plus the event type. The database
+  `social.source.updated.v1`, `social.source.removed.v1` and `platform.notification.raised.v1` to `evt.` plus
+  the event type. The database
   refuses any other subject in the outbox.
 - A failed publication records an attempt count, a failure class and the time of the next attempt. The wait
   starts at 2 seconds, doubles and stops at 5 minutes. Later rows are still published. The relay keeps running, and its readiness check

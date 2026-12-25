@@ -19,12 +19,13 @@ ratatoskr-threads-archive           = { version = "=0.1.0", path = "crates/threa
 # The social-source and event-envelope wire contracts are pinned to the accepted
 # producer/Knowledge boundary revision. The full revision, rather than the
 # transport URL, is the compatibility guarantee until registry publication.
-ratatoskr-social-contracts    = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
-ratatoskr-event-envelope      = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
-ratatoskr-error-contracts     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
-ratatoskr-identifiers         = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
-ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
-ratatoskr-service-runtime     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "94c5c0b231f3580640a02ecfa9d15b84ae1d0568" }
+ratatoskr-social-contracts    = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "07e556c54b702f70137860d53cacd18e63926edc" }
+ratatoskr-event-envelope      = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "07e556c54b702f70137860d53cacd18e63926edc" }
+ratatoskr-error-contracts     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "07e556c54b702f70137860d53cacd18e63926edc" }
+ratatoskr-identifiers         = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "07e556c54b702f70137860d53cacd18e63926edc" }
+ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "07e556c54b702f70137860d53cacd18e63926edc" }
+ratatoskr-notification-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "07e556c54b702f70137860d53cacd18e63926edc" }
+ratatoskr-service-runtime     = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "07e556c54b702f70137860d53cacd18e63926edc" }
 
 # ---- async runtime and HTTP ----
 tokio      = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
@@ -35,6 +36,12 @@ nkeys         = "0.6.0"
 futures-util = "0.3.34"
 tower      = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
+# `rustls-no-provider`: the client of the official API gets a complete rustls configuration instead
+# of the one reqwest builds: the aws-lc-rs provider and the bundled webpki roots (not the host
+# certificate store). It installs no process-wide provider.
+reqwest      = { version = "0.13.5", default-features = false, features = ["form", "query", "rustls-no-provider"] }
+rustls       = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1.0.12"
 
 # ---- persistence ----
 # No `migrate` feature: the schema is one file, `include_str!`d into the binary by
@@ -50,8 +57,8 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 ] }
 
 # ---- configuration and secrets ----
-secrecy = "0.10.3"
-# Fleet OAuth envelope: AES-256-GCM with explicit key generation and fresh nonces.
+secrecy = { version = "0.10.3", features = ["serde"] }
+# The envelope of the stored token: AES-256-GCM with a fresh nonce for each one.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
 getrandom = "0.4.4"
 
@@ -63,7 +70,7 @@ metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 
 # ---- time ----
 # `clock` + `std` only: `timestamptz` maps to `DateTime<Utc>` through sqlx's
-# `chrono` feature; later OAuth expiry work reuses the same mapping.
+# `chrono` feature, and the expiry of a token uses the same mapping.
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 
 # ---- identifiers ----

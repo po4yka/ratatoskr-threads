@@ -1,700 +1,493 @@
-//! Official Threads OAuth primitives.
+//! The connection of a Threads account: the authorization that an operator opens in a browser, and
+//! the stored grant.
 
-use std::collections::BTreeMap;
+use std::time::Duration;
 
-use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce, aead::Aead};
-use sha2::{Digest as _, Sha256};
+use chrono::{DateTime, Utc};
+use reqwest::Url;
+use secrecy::{ExposeSecret as _, SecretString};
+use sqlx::PgConnection;
+use uuid::Uuid;
 
 use crate::Database;
-use crate::capability::{AcquisitionMode, NATIVE_SAVED_LIST_SYNC, SupportStatus};
+use crate::credential_cipher::{CredentialCipher, CredentialCipherError};
+use crate::notifications;
+use crate::threads_api::{ApiError, LongLivedToken, Profile, ThreadsApi};
 
-const FORMAT_MARKER: [u8; 2] = [b't', 1];
-const GENERATION_LEN: usize = 4;
-const OWNER_BINDING_LEN: usize = 32;
-const NONCE_LEN: usize = 12;
-const TAG_LEN: usize = 16;
-const HEADER_LEN: usize = FORMAT_MARKER.len() + GENERATION_LEN + OWNER_BINDING_LEN + NONCE_LEN;
-const CREDENTIAL_LABEL: &[u8] = b"ratatoskr/threads/official-credential/v1";
-type ParsedEnvelope<'a> = (u32, [u8; OWNER_BINDING_LEN], [u8; NONCE_LEN], &'a [u8]);
+/// Where the user grants the permission.
+const AUTHORIZATION_ADDRESS: &str = "https://threads.com/oauth/authorize";
 
-/// The official account type the provider reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountType {
-    /// A creator account.
-    Creator,
+/// The only permission that is asked for. It lets the service read the own posts and nothing else.
+pub const SCOPE: &str = "threads_basic";
+
+/// How long before the end of a token its refresh starts: half of its 60 days.
+const REFRESH_BEFORE_END: Duration = Duration::from_hours(30 * 24);
+
+/// The wait after a refresh that got no answer. In 30 days it is tried about 120 times.
+const REFRESH_RETRY: Duration = Duration::from_hours(6);
+
+/// Meta refreshes only a token that is at least 24 hours old.
+const YOUNGEST_REFRESH: Duration = Duration::from_hours(24);
+
+/// The registered app that asks for the permission.
+#[derive(Debug, Clone, Copy)]
+pub struct App<'a> {
+    /// The identifier of the app.
+    pub id: &'a str,
+    /// The registered address to which the browser is sent back.
+    pub redirect_uri: &'a str,
 }
 
-/// A capability evaluated for one connected official account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum OfficialCapability {
-    /// The provider can identify the connected account.
-    AccountIdentity,
-    /// Own-account content synchronization.
-    OwnAccountSync,
-    /// Personal native Saved-list synchronization.
-    NativeSavedList,
-    /// Provider publishing.
-    Publishing,
+/// One authorization that waits for its answer. Its state lives in this process alone.
+pub struct Authorization<'a> {
+    app: App<'a>,
+    state: SecretString,
 }
 
-/// Whether an account capability is usable by this product.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CapabilityAvailability {
-    /// The capability is usable now.
-    Available,
-    /// The capability is unavailable with an explicit non-secret reason.
-    Unavailable(String),
-}
-
-/// Stable account metadata returned by the official provider.
-#[derive(Debug, Clone)]
-pub struct OfficialAccount {
-    account_id: uuid::Uuid,
-    user_ref: uuid::Uuid,
-    provider_account_id: String,
-    username: String,
-    account_type: AccountType,
-}
-
-/// A provider grant that has not yet crossed the encrypted storage boundary.
-#[derive(Clone)]
-pub struct OfficialGrant {
-    access_token: String,
-    refresh_token: String,
-    scopes: Vec<String>,
-    expires_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl std::fmt::Debug for OfficialGrant {
+impl std::fmt::Debug for Authorization<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("OfficialGrant")
-            .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &"[REDACTED]")
-            .field("scopes", &self.scopes)
-            .field("expires_at", &self.expires_at)
+            .debug_struct("Authorization")
+            .field("app", &self.app)
+            .field("state", &"[REDACTED]")
             .finish()
     }
 }
 
-/// Whether the provider definitively acknowledged account revocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RevocationOutcome {
-    /// The provider definitively acknowledged the revoke request.
-    Confirmed,
-    /// The provider request did not produce a definitive response.
-    Uncertain,
+/// Why the pasted address gives no code. No variant holds a part of the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthorizationError {
+    /// The random source of the operating system failed.
+    #[error("no state could be generated")]
+    Randomness,
+    /// The configured redirect address is no address.
+    #[error("the configured redirect address is not valid")]
+    RedirectAddress,
+    /// The text is not the redirect address of this app.
+    #[error("the pasted text is not the registered redirect address")]
+    AnotherAddress,
+    /// The state belongs to another authorization.
+    #[error("the pasted address belongs to another authorization; start again")]
+    AnotherState,
+    /// The user did not grant the permission.
+    #[error("the permission was not granted")]
+    Denied,
+    /// The address has no code.
+    #[error("the pasted address has no code")]
+    NoCode,
 }
 
-/// A non-secret remaining-budget observation from an official provider response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BudgetObservation {
-    endpoint_class: String,
-    remaining: u32,
-    resets_at: Option<chrono::DateTime<chrono::Utc>>,
-    request_id: Option<String>,
+impl<'a> Authorization<'a> {
+    /// Starts an authorization with a fresh state.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorizationError::Randomness`] when the operating system gives no random bytes.
+    pub fn begin(app: App<'a>) -> Result<Self, AuthorizationError> {
+        let mut state = [0_u8; 32];
+        getrandom::fill(&mut state).map_err(|_| AuthorizationError::Randomness)?;
+        Ok(Self {
+            app,
+            state: SecretString::from(state.iter().fold(String::new(), |mut text, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(text, "{byte:02x}");
+                text
+            })),
+        })
+    }
+
+    /// The address that the operator opens.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorizationError::RedirectAddress`] never happens for the fixed address of Threads.
+    pub fn address(&self) -> Result<String, AuthorizationError> {
+        Url::parse_with_params(
+            AUTHORIZATION_ADDRESS,
+            [
+                ("client_id", self.app.id),
+                ("redirect_uri", self.app.redirect_uri),
+                ("scope", SCOPE),
+                ("response_type", "code"),
+                ("state", self.state.expose_secret()),
+            ],
+        )
+        .map(String::from)
+        .map_err(|_| AuthorizationError::RedirectAddress)
+    }
+
+    /// Takes the code out of the address to which the browser was sent back. Meta appends `#_` to
+    /// it, which is a fragment and so no part of the code.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthorizationError`] when the address is another one, has another state or has no code.
+    pub fn code(&self, pasted: &SecretString) -> Result<SecretString, AuthorizationError> {
+        let registered =
+            Url::parse(self.app.redirect_uri).map_err(|_| AuthorizationError::RedirectAddress)?;
+        let pasted = Url::parse(pasted.expose_secret().trim())
+            .map_err(|_| AuthorizationError::AnotherAddress)?;
+        if pasted.origin() != registered.origin() || pasted.path() != registered.path() {
+            return Err(AuthorizationError::AnotherAddress);
+        }
+        let only = |name: &str| {
+            let mut values = pasted
+                .query_pairs()
+                .filter(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned());
+            values.next().filter(|_| values.next().is_none())
+        };
+        if only("state").as_deref() != Some(self.state.expose_secret()) {
+            return Err(AuthorizationError::AnotherState);
+        }
+        if only("error").is_some() {
+            return Err(AuthorizationError::Denied);
+        }
+        only("code")
+            .filter(|code| !code.is_empty())
+            .map(SecretString::from)
+            .ok_or(AuthorizationError::NoCode)
+    }
 }
 
-/// A store for official credential lifecycle state.
-#[derive(Debug, Clone)]
-pub struct OfficialCredentialStore {
+/// Why an account was not connected or its grant not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectionError {
+    /// The provider refused or did not answer.
+    #[error(transparent)]
+    Provider(#[from] ApiError),
+    /// The token could not be sealed.
+    #[error(transparent)]
+    Cipher(#[from] CredentialCipherError),
+    /// The database failed.
+    #[error("the connection could not be stored")]
+    Storage(#[from] sqlx::Error),
+    /// The user has a connection to another Threads account.
+    #[error("this user is connected to another Threads account; disconnect that one first")]
+    AnotherAccount,
+    /// Another user connected this Threads account.
+    #[error("this Threads account belongs to another user of Ratatoskr")]
+    AnotherUser,
+}
+
+/// Exchanges the code twice, asks who the account is, and stores the connection of `user`. An
+/// earlier token of the same account is replaced. Returns the user name of the account.
+///
+/// # Errors
+///
+/// [`ConnectionError`]. Nothing is stored then, and the code cannot be used again.
+pub async fn connect(
+    api: &ThreadsApi,
+    accounts: &AccountStore,
+    app: App<'_>,
+    app_secret: &SecretString,
+    user: Uuid,
+    code: &SecretString,
+) -> Result<String, ConnectionError> {
+    let short = api
+        .exchange_code(app.id, app_secret, app.redirect_uri, code)
+        .await?;
+    let token = api.exchange_for_long_lived(app_secret, &short).await?;
+    let profile = api.profile(&token.token).await?;
+    accounts.connect(user, &profile, &token).await?;
+    Ok(profile.username)
+}
+
+/// The grant of one connected account.
+#[derive(Debug)]
+pub(crate) struct Grant {
+    pub(crate) account_id: Uuid,
+    pub(crate) credential_id: Uuid,
+    pub(crate) token: SecretString,
+    pub(crate) refresh_due: bool,
+}
+
+/// What the store holds for an account that should have a grant.
+#[derive(Debug)]
+pub(crate) enum StoredGrant {
+    /// A token that can be used.
+    Usable(Grant),
+    /// A token that expired or does not open with the key.
+    Unusable {
+        /// The row of the token.
+        credential_id: Uuid,
+    },
+    /// The account has no connection any more.
+    None,
+}
+
+/// The connected accounts and their encrypted tokens.
+#[derive(Debug)]
+pub struct AccountStore {
     database: Database,
     cipher: CredentialCipher,
 }
 
-/// A non-secret credential lifecycle failure.
-#[derive(Debug, thiserror::Error)]
-pub enum OfficialOAuthError {
-    /// Credential encryption or decoding failed.
-    #[error("official credential processing failed")]
-    Credential(#[from] CredentialCipherError),
-    /// The durable store rejected a lifecycle operation.
-    #[error("official credential storage failed")]
-    Storage(#[source] sqlx::Error),
-    /// This placeholder path is not implemented.
-    #[error("official credential lifecycle is not implemented")]
-    Unavailable,
-    /// The provider did not confirm revocation, so local material was retained.
-    #[error("official credential revocation is uncertain")]
-    RevocationUncertain,
-}
-
-impl OfficialAccount {
-    /// Creates validated official account metadata.
+impl AccountStore {
+    /// The accounts of `database`, whose tokens `cipher` seals.
     #[must_use]
-    pub fn new(
-        account_id: uuid::Uuid,
-        user_ref: uuid::Uuid,
-        provider_account_id: &str,
-        username: &str,
-        account_type: AccountType,
-    ) -> Self {
-        Self {
-            account_id,
-            user_ref,
-            provider_account_id: provider_account_id.to_owned(),
-            username: username.to_owned(),
-            account_type,
-        }
-    }
-}
-
-impl OfficialGrant {
-    /// Creates a grant that will be encrypted before durable storage.
-    #[must_use]
-    pub fn new(
-        access_token: &str,
-        refresh_token: &str,
-        scopes: Vec<String>,
-        expires_at: chrono::DateTime<chrono::Utc>,
-    ) -> Self {
-        Self {
-            access_token: access_token.to_owned(),
-            refresh_token: refresh_token.to_owned(),
-            scopes,
-            expires_at,
-        }
-    }
-}
-
-impl OfficialCredentialStore {
-    /// Creates an official credential store over the service-owned database.
-    #[must_use]
-    pub fn new(database: Database, cipher: CredentialCipher) -> Self {
+    pub const fn new(database: Database, cipher: CredentialCipher) -> Self {
         Self { database, cipher }
     }
 
-    /// Records a connected account and its encrypted official grant.
+    /// Stores the connection of `user` to the account of `profile`, or replaces its token.
     ///
     /// # Errors
     ///
-    /// Returns an error when sealing or the atomic database write fails.
+    /// [`ConnectionError`] when the account or the user has another connection, or the write fails.
     pub async fn connect(
         &self,
-        account: OfficialAccount,
-        grant: OfficialGrant,
-    ) -> Result<(), OfficialOAuthError> {
-        let owner = account.account_id.to_string();
-        let access = self.cipher.seal(&owner, &grant.access_token, "")?;
-        let refresh = self.cipher.seal(&owner, &grant.refresh_token, "")?;
-        let scopes = grant.scopes.join(" ");
-        let mut transaction = self
-            .database
-            .pool()
-            .begin()
-            .await
-            .map_err(OfficialOAuthError::Storage)?;
+        user: Uuid,
+        profile: &Profile,
+        token: &LongLivedToken,
+    ) -> Result<(), ConnectionError> {
+        let mut transaction = self.database.pool().begin().await?;
+        let known: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "select account_id, user_ref from threads_archive.accounts \
+             where provider_account_id = $1 for update",
+        )
+        .bind(&profile.id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if known.is_some_and(|(_, owner)| owner != user) {
+            return Err(ConnectionError::AnotherUser);
+        }
+        let account_id = known.map_or_else(Uuid::now_v7, |(account_id, _)| account_id);
+        let another: bool = sqlx::query_scalar(
+            "select exists (select 1 from threads_archive.accounts \
+             where user_ref = $1 and account_id <> $2 and connection_status <> 'disconnected')",
+        )
+        .bind(user)
+        .bind(account_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if another {
+            return Err(ConnectionError::AnotherAccount);
+        }
         sqlx::query(
             "insert into threads_archive.accounts \
-             (account_id, user_ref, provider_account_id, username, account_type, connection_status, scopes, connected_at) \
-             values ($1, $2, $3, $4, $5, 'connected', $6, now())",
-        )
-        .bind(account.account_id)
-        .bind(account.user_ref)
-        .bind(account.provider_account_id)
-        .bind(account.username)
-        .bind(account.account_type.as_str())
-        .bind(&scopes)
-        .execute(&mut *transaction)
-        .await
-        .map_err(OfficialOAuthError::Storage)?;
-        sqlx::query("delete from threads_archive.credentials where account_id = $1")
-            .bind(account.account_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(OfficialOAuthError::Storage)?;
-        sqlx::query(
-            "insert into threads_archive.credentials \
-             (credential_id, account_id, access_token_ciphertext, token_version, scopes, refresh_token_ciphertext, expires_at, rotated_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, now())",
-        )
-        .bind(uuid::Uuid::now_v7())
-        .bind(account.account_id)
-        .bind(access.ciphertext())
-        .bind(i32::try_from(self.cipher.generation).map_err(|_| OfficialOAuthError::Unavailable)?)
-        .bind(&scopes)
-        .bind(refresh.ciphertext())
-        .bind(grant.expires_at)
-        .execute(&mut *transaction)
-        .await
-        .map_err(OfficialOAuthError::Storage)?;
-        append_audit(&mut transaction, account.account_id, "connected").await?;
-        transaction
-            .commit()
-            .await
-            .map_err(OfficialOAuthError::Storage)
-    }
-
-    /// Scrubs an officially revoked account's local credential material.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the atomic scrub transaction fails.
-    pub async fn revoke(
-        &self,
-        account_id: uuid::Uuid,
-        outcome: RevocationOutcome,
-    ) -> Result<(), OfficialOAuthError> {
-        match outcome {
-            RevocationOutcome::Confirmed => self.scrub_revoked(account_id).await,
-            RevocationOutcome::Uncertain => Err(OfficialOAuthError::RevocationUncertain),
-        }
-    }
-
-    /// Replaces an account's active grant after a successful official refresh.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when encryption or the atomic replacement fails.
-    pub async fn refresh(
-        &self,
-        account_id: uuid::Uuid,
-        grant: OfficialGrant,
-    ) -> Result<(), OfficialOAuthError> {
-        let owner = account_id.to_string();
-        let access = self.cipher.seal(&owner, &grant.access_token, "")?;
-        let refresh = self.cipher.seal(&owner, &grant.refresh_token, "")?;
-        let scopes = grant.scopes.join(" ");
-        let mut transaction = self
-            .database
-            .pool()
-            .begin()
-            .await
-            .map_err(OfficialOAuthError::Storage)?;
-        sqlx::query("delete from threads_archive.credentials where account_id = $1")
-            .bind(account_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(OfficialOAuthError::Storage)?;
-        sqlx::query("update threads_archive.accounts set scopes = $2, connection_status = 'connected', updated_at = now() where account_id = $1")
-            .bind(account_id).bind(&scopes).execute(&mut *transaction).await.map_err(OfficialOAuthError::Storage)?;
-        sqlx::query("insert into threads_archive.credentials (credential_id, account_id, access_token_ciphertext, token_version, scopes, refresh_token_ciphertext, expires_at, rotated_at) values ($1, $2, $3, $4, $5, $6, $7, now())")
-            .bind(uuid::Uuid::now_v7()).bind(account_id).bind(access.ciphertext())
-            .bind(i32::try_from(self.cipher.generation).map_err(|_| OfficialOAuthError::Unavailable)?)
-            .bind(&scopes).bind(refresh.ciphertext()).bind(grant.expires_at)
-            .execute(&mut *transaction).await.map_err(OfficialOAuthError::Storage)?;
-        append_audit(&mut transaction, account_id, "refreshed").await?;
-        transaction
-            .commit()
-            .await
-            .map_err(OfficialOAuthError::Storage)
-    }
-
-    /// Records one validated official API budget observation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the observation does not fit durable bounds or its write fails.
-    pub async fn record_budget(
-        &self,
-        account_id: uuid::Uuid,
-        observation: BudgetObservation,
-    ) -> Result<(), OfficialOAuthError> {
-        sqlx::query(
-            "insert into threads_archive.account_budgets \
-             (account_id, endpoint_class, remaining, resets_at, request_id) values ($1, $2, $3, $4, $5) \
-             on conflict (account_id, endpoint_class) do update set \
-             remaining = excluded.remaining, resets_at = excluded.resets_at, request_id = excluded.request_id, observed_at = now()",
+             (account_id, user_ref, provider_account_id, username, connection_status, scopes, \
+              connected_at) values ($1, $2, $3, $4, 'connected', $5, now()) \
+             on conflict (account_id) do update set username = excluded.username, \
+             connection_status = excluded.connection_status, scopes = excluded.scopes, \
+             connected_at = excluded.connected_at, updated_at = now()",
         )
         .bind(account_id)
-        .bind(observation.endpoint_class)
-        .bind(i32::try_from(observation.remaining).map_err(|_| OfficialOAuthError::Unavailable)?)
-        .bind(observation.resets_at)
-        .bind(observation.request_id)
-        .execute(self.database.pool())
-        .await
-        .map_err(OfficialOAuthError::Storage)?;
+        .bind(user)
+        .bind(&profile.id)
+        .bind(&profile.username)
+        .bind(SCOPE)
+        .execute(&mut *transaction)
+        .await?;
+        delete_credential(&mut transaction, account_id).await?;
+        self.insert_credential(&mut transaction, account_id, token)
+            .await?;
+        // A first run follows at once, and a listing goes on where the last complete one ended.
+        sqlx::query(
+            "insert into threads_archive.account_sync_checkpoints (account_id) values ($1) \
+             on conflict (account_id) do update set next_run_at = now()",
+        )
+        .bind(account_id)
+        .execute(&mut *transaction)
+        .await?;
+        audit(&mut transaction, account_id, "connected").await?;
+        transaction.commit().await?;
         Ok(())
     }
 
-    async fn scrub_revoked(&self, account_id: uuid::Uuid) -> Result<(), OfficialOAuthError> {
-        let mut transaction = self
-            .database
-            .pool()
-            .begin()
-            .await
-            .map_err(OfficialOAuthError::Storage)?;
-        sqlx::query("delete from threads_archive.credentials where account_id = $1")
-            .bind(account_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(OfficialOAuthError::Storage)?;
-        sqlx::query(
-            "update threads_archive.accounts \
-             set connection_status = 'revoked', scopes = '', updated_at = now() where account_id = $1",
-        )
-        .bind(account_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(OfficialOAuthError::Storage)?;
-        append_audit(&mut transaction, account_id, "revoked").await?;
-        transaction
-            .commit()
-            .await
-            .map_err(OfficialOAuthError::Storage)
-    }
-}
-
-impl BudgetObservation {
-    /// Creates a bounded budget observation without provider response bodies or credentials.
+    /// Ends the connection of `user` and deletes its token. The posts stay in the library. Returns
+    /// the user name of the account, or `None` when the user has no connection.
     ///
     /// # Errors
     ///
-    /// Returns an error when endpoint or request identifiers exceed their durable bounds.
-    pub fn new(
-        endpoint_class: &str,
-        remaining: u32,
-        resets_at: Option<chrono::DateTime<chrono::Utc>>,
-        request_id: Option<&str>,
-    ) -> Result<Self, OfficialOAuthError> {
-        if endpoint_class.is_empty()
-            || endpoint_class.len() > 64
-            || request_id.is_some_and(|id| id.len() > 256)
-        {
-            return Err(OfficialOAuthError::Unavailable);
-        }
-        Ok(Self {
-            endpoint_class: endpoint_class.to_owned(),
-            remaining,
-            resets_at,
-            request_id: request_id.map(str::to_owned),
+    /// `sqlx::Error` when the write fails.
+    pub async fn disconnect(&self, user: Uuid) -> Result<Option<String>, sqlx::Error> {
+        disconnect(&self.database, user).await
+    }
+
+    /// Opens the token of an account.
+    pub(crate) async fn grant(&self, account_id: Uuid) -> Result<StoredGrant, sqlx::Error> {
+        let row: Option<(Uuid, Vec<u8>, bool, bool)> = sqlx::query_as(
+            "select credential_id, access_token_ciphertext, expires_at <= now(), \
+                    refresh_after <= now() \
+             from threads_archive.credentials join threads_archive.accounts using (account_id) \
+             where account_id = $1 and connection_status = 'connected'",
+        )
+        .bind(account_id)
+        .fetch_optional(self.database.pool())
+        .await?;
+        let Some((credential_id, envelope, expired, refresh_due)) = row else {
+            return Ok(StoredGrant::None);
+        };
+        Ok(match self.cipher.open(account_id, &envelope) {
+            Ok(token) if !expired => StoredGrant::Usable(Grant {
+                account_id,
+                credential_id,
+                token,
+                refresh_due,
+            }),
+            _ => StoredGrant::Unusable { credential_id },
         })
     }
-}
 
-impl AccountType {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Creator => "creator",
+    /// Replaces the token of `grant` by its refreshed one. A connection that changed in the meantime
+    /// keeps its own token.
+    pub(crate) async fn refreshed(
+        &self,
+        grant: &Grant,
+        token: &LongLivedToken,
+    ) -> Result<(), ConnectionError> {
+        let mut transaction = self.database.pool().begin().await?;
+        if !take_credential(&mut transaction, grant.account_id, grant.credential_id).await? {
+            return Ok(());
         }
+        self.insert_credential(&mut transaction, grant.account_id, token)
+            .await?;
+        audit(&mut transaction, grant.account_id, "refreshed").await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Plans the next try after a refresh that got no answer.
+    pub(crate) async fn refresh_later(&self, grant: &Grant) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "update threads_archive.credentials \
+             set refresh_after = now() + make_interval(secs => $2) where credential_id = $1",
+        )
+        .bind(grant.credential_id)
+        .bind(REFRESH_RETRY.as_secs_f64())
+        .execute(self.database.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Marks that the account needs a new grant, deletes the refused token and tells the user once.
+    /// An answer about a token that was replaced in the meantime changes nothing.
+    pub(crate) async fn needs_new_grant(
+        &self,
+        account_id: Uuid,
+        credential_id: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        let mut transaction = self.database.pool().begin().await?;
+        if !take_credential(&mut transaction, account_id, credential_id).await? {
+            return Ok(());
+        }
+        let (owner, username): (Uuid, String) = sqlx::query_as(
+            "update threads_archive.accounts \
+             set connection_status = 'reauthorization_required', updated_at = now() \
+             where account_id = $1 returning user_ref, username",
+        )
+        .bind(account_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        audit(&mut transaction, account_id, "reauthorization_required").await?;
+        notifications::connection_refused(&mut transaction, owner, &username).await?;
+        transaction.commit().await
+    }
+
+    async fn insert_credential(
+        &self,
+        connection: &mut PgConnection,
+        account_id: Uuid,
+        token: &LongLivedToken,
+    ) -> Result<(), ConnectionError> {
+        let envelope = self.cipher.seal(account_id, &token.token)?;
+        let now = Utc::now();
+        let refresh_in = token
+            .expires_in
+            .saturating_sub(REFRESH_BEFORE_END)
+            .max(YOUNGEST_REFRESH);
+        sqlx::query(
+            "insert into threads_archive.credentials \
+             (credential_id, account_id, access_token_ciphertext, expires_at, refresh_after) \
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(account_id)
+        .bind(envelope)
+        .bind(later(now, token.expires_in))
+        .bind(later(now, refresh_in))
+        .execute(connection)
+        .await?;
+        Ok(())
     }
 }
 
-async fn append_audit(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    account_id: uuid::Uuid,
-    event_kind: &str,
-) -> Result<(), OfficialOAuthError> {
-    sqlx::query(
-        "insert into threads_archive.credential_audit (audit_id, account_id, event_kind) values ($1, $2, $3)",
+/// Ends the connection of `user`, see [`AccountStore::disconnect`]. It needs no key.
+///
+/// # Errors
+///
+/// `sqlx::Error` when the write fails.
+pub async fn disconnect(database: &Database, user: Uuid) -> Result<Option<String>, sqlx::Error> {
+    let mut transaction = database.pool().begin().await?;
+    let account: Option<(Uuid, String)> = sqlx::query_as(
+        "update threads_archive.accounts \
+         set connection_status = 'disconnected', scopes = '', updated_at = now() \
+         where user_ref = $1 and connection_status <> 'disconnected' \
+         returning account_id, username",
     )
-    .bind(uuid::Uuid::now_v7())
-    .bind(account_id)
-    .bind(event_kind)
-    .execute(&mut **transaction)
-    .await
-    .map_err(OfficialOAuthError::Storage)?;
+    .bind(user)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let Some((account_id, username)) = account else {
+        return Ok(None);
+    };
+    delete_credential(&mut transaction, account_id).await?;
+    audit(&mut transaction, account_id, "disconnected").await?;
+    transaction.commit().await?;
+    Ok(Some(username))
+}
+
+fn later(now: DateTime<Utc>, wait: Duration) -> DateTime<Utc> {
+    chrono::TimeDelta::from_std(wait)
+        .ok()
+        .and_then(|wait| now.checked_add_signed(wait))
+        .unwrap_or(now)
+}
+
+/// Deletes the token that an answer was about, with the account locked. Returns whether it was
+/// still the token of a connected account.
+async fn take_credential(
+    connection: &mut PgConnection,
+    account_id: Uuid,
+    credential_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    // The account first, in the order of every other writer, so that two of them cannot deadlock.
+    sqlx::query("select 1 from threads_archive.accounts where account_id = $1 for update")
+        .bind(account_id)
+        .execute(&mut *connection)
+        .await?;
+    let deleted = sqlx::query("delete from threads_archive.credentials where credential_id = $1")
+        .bind(credential_id)
+        .execute(connection)
+        .await?;
+    Ok(deleted.rows_affected() > 0)
+}
+
+async fn delete_credential(
+    connection: &mut PgConnection,
+    account_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from threads_archive.credentials where account_id = $1")
+        .bind(account_id)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 
-/// Reconciles official account discovery against the local capability matrix.
-#[must_use]
-pub fn reconcile_capabilities(
-    _account_type: AccountType,
-    scopes: &[String],
-) -> BTreeMap<OfficialCapability, CapabilityAvailability> {
-    let has_basic = scopes.iter().any(|scope| scope == "threads_basic");
-    BTreeMap::from([
-        (
-            OfficialCapability::AccountIdentity,
-            availability_for_scope(has_basic, "threads_basic"),
-        ),
-        (
-            OfficialCapability::OwnAccountSync,
-            availability_for_own_account_sync(has_basic),
-        ),
-        (
-            OfficialCapability::NativeSavedList,
-            CapabilityAvailability::Unavailable(NATIVE_SAVED_LIST_SYNC.reason.to_owned()),
-        ),
-        (
-            OfficialCapability::Publishing,
-            CapabilityAvailability::Unavailable("publishing requires separate consent".to_owned()),
-        ),
-    ])
-}
-
-fn availability_for_own_account_sync(has_basic: bool) -> CapabilityAvailability {
-    match AcquisitionMode::OwnAccountSync.capability().status {
-        SupportStatus::Supported => availability_for_scope(has_basic, "threads_basic"),
-        status => availability_for_matrix(status),
-    }
-}
-
-fn availability_for_scope(has_scope: bool, required_scope: &str) -> CapabilityAvailability {
-    if has_scope {
-        CapabilityAvailability::Available
-    } else {
-        CapabilityAvailability::Unavailable(format!("missing required scope: {required_scope}"))
-    }
-}
-
-fn availability_for_matrix(status: SupportStatus) -> CapabilityAvailability {
-    match status {
-        SupportStatus::Supported => CapabilityAvailability::Available,
-        SupportStatus::Planned => {
-            CapabilityAvailability::Unavailable("own_account_sync is planned".to_owned())
-        }
-        SupportStatus::NotSupported => {
-            CapabilityAvailability::Unavailable("own_account_sync is not supported".to_owned())
-        }
-    }
-}
-
-/// Errors from the credential envelope boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum CredentialCipherError {
-    /// Key generation zero is not a meaningful configured key generation.
-    #[error("credential key generation is invalid")]
-    InvalidKeyGeneration,
-    /// The envelope does not contain one complete supported credential message.
-    #[error("credential envelope is malformed")]
-    MalformedEnvelope,
-    /// The envelope was written under a different configured key generation.
-    #[error("credential envelope key generation does not match")]
-    KeyGeneration,
-    /// The envelope belongs to another account.
-    #[error("credential envelope owner binding does not match")]
-    Binding,
-    /// The authenticated encryption operation was refused.
-    #[error("credential envelope authentication failed")]
-    Authentication,
-    /// The operating-system random source was unavailable.
-    #[error("credential nonce could not be generated")]
-    Randomness,
-}
-
-/// A credential cipher configured with one master key generation.
-#[derive(Clone)]
-pub struct CredentialCipher {
-    key: [u8; 32],
-    generation: u32,
-}
-
-/// An encrypted credential envelope.
-#[derive(Clone)]
-pub struct CredentialEnvelope {
-    ciphertext: Vec<u8>,
-}
-
-/// Decrypted credential material for the official adapter.
-#[derive(Clone, PartialEq, Eq)]
-pub struct OfficialCredential {
-    access_token: String,
-    refresh_token: String,
-}
-
-impl CredentialCipher {
-    /// Constructs a cipher from the configured master key and its generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CredentialCipherError::InvalidKeyGeneration`] for generation zero.
-    pub fn new(key: [u8; 32], generation: u32) -> Result<Self, CredentialCipherError> {
-        if generation == 0 {
-            return Err(CredentialCipherError::InvalidKeyGeneration);
-        }
-        Ok(Self { key, generation })
-    }
-
-    /// Seals one official access and refresh grant for an account.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when operating-system randomness or authenticated encryption fails.
-    pub fn seal(
-        &self,
-        owner: &str,
-        access_token: &str,
-        refresh_token: &str,
-    ) -> Result<CredentialEnvelope, CredentialCipherError> {
-        let mut nonce = [0_u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|_| CredentialCipherError::Randomness)?;
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|_| CredentialCipherError::Authentication)?;
-        let binding = owner_binding(owner);
-        let plaintext = encode_credential(access_token, refresh_token)?;
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from(nonce).as_ref(),
-                aes_gcm::aead::Payload {
-                    msg: &plaintext,
-                    aad: &associated_data(owner),
-                },
-            )
-            .map_err(|_| CredentialCipherError::Authentication)?;
-        let mut envelope = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-        envelope.extend_from_slice(&FORMAT_MARKER);
-        envelope.extend_from_slice(&self.generation.to_be_bytes());
-        envelope.extend_from_slice(&binding);
-        envelope.extend_from_slice(&nonce);
-        envelope.extend_from_slice(&ciphertext);
-        Ok(CredentialEnvelope {
-            ciphertext: envelope,
-        })
-    }
-
-    /// Opens a credential envelope for its account owner.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the message is malformed, belongs to another owner,
-    /// has another key generation, or fails authentication.
-    pub fn open(
-        &self,
-        owner: &str,
-        envelope: &CredentialEnvelope,
-    ) -> Result<OfficialCredential, CredentialCipherError> {
-        let (generation, binding, nonce, ciphertext) = parse_envelope(envelope.ciphertext())?;
-        if generation != self.generation {
-            return Err(CredentialCipherError::KeyGeneration);
-        }
-        if binding != owner_binding(owner) {
-            return Err(CredentialCipherError::Binding);
-        }
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|_| CredentialCipherError::Authentication)?;
-        let plaintext = cipher
-            .decrypt(
-                Nonce::from(nonce).as_ref(),
-                aes_gcm::aead::Payload {
-                    msg: ciphertext,
-                    aad: &associated_data(owner),
-                },
-            )
-            .map_err(|_| CredentialCipherError::Authentication)?;
-        decode_credential(&plaintext)
-    }
-}
-
-impl std::fmt::Debug for CredentialCipher {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CredentialCipher")
-            .field("key", &"[REDACTED]")
-            .field("generation", &self.generation)
-            .finish()
-    }
-}
-
-impl std::fmt::Debug for CredentialEnvelope {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CredentialEnvelope")
-            .field("ciphertext", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl std::fmt::Debug for OfficialCredential {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("OfficialCredential([REDACTED])")
-    }
-}
-
-fn owner_binding(owner: &str) -> [u8; OWNER_BINDING_LEN] {
-    Sha256::digest([CREDENTIAL_LABEL, owner.as_bytes()].concat()).into()
-}
-
-fn associated_data(owner: &str) -> Vec<u8> {
-    [CREDENTIAL_LABEL, owner.as_bytes()].concat()
-}
-
-fn encode_credential(
-    access_token: &str,
-    refresh_token: &str,
-) -> Result<Vec<u8>, CredentialCipherError> {
-    let access =
-        u32::try_from(access_token.len()).map_err(|_| CredentialCipherError::MalformedEnvelope)?;
-    let refresh =
-        u32::try_from(refresh_token.len()).map_err(|_| CredentialCipherError::MalformedEnvelope)?;
-    let mut plaintext = Vec::with_capacity(8 + access_token.len() + refresh_token.len());
-    plaintext.extend_from_slice(&access.to_be_bytes());
-    plaintext.extend_from_slice(access_token.as_bytes());
-    plaintext.extend_from_slice(&refresh.to_be_bytes());
-    plaintext.extend_from_slice(refresh_token.as_bytes());
-    Ok(plaintext)
-}
-
-fn parse_envelope(envelope: &[u8]) -> Result<ParsedEnvelope<'_>, CredentialCipherError> {
-    if envelope.len() < HEADER_LEN + TAG_LEN
-        || envelope.get(..FORMAT_MARKER.len()) != Some(&FORMAT_MARKER)
-    {
-        return Err(CredentialCipherError::MalformedEnvelope);
-    }
-    let generation_start = FORMAT_MARKER.len();
-    let binding_start = generation_start + GENERATION_LEN;
-    let nonce_start = binding_start + OWNER_BINDING_LEN;
-    let generation = parse_array::<GENERATION_LEN>(envelope.get(generation_start..binding_start))
-        .map(u32::from_be_bytes)?;
-    let binding = parse_array::<OWNER_BINDING_LEN>(envelope.get(binding_start..nonce_start))?;
-    let nonce_end = nonce_start + NONCE_LEN;
-    let nonce = parse_array::<NONCE_LEN>(envelope.get(nonce_start..nonce_end))?;
-    let ciphertext = envelope
-        .get(nonce_end..)
-        .ok_or(CredentialCipherError::MalformedEnvelope)?;
-    Ok((generation, binding, nonce, ciphertext))
-}
-
-fn parse_array<const SIZE: usize>(
-    input: Option<&[u8]>,
-) -> Result<[u8; SIZE], CredentialCipherError> {
-    input
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(CredentialCipherError::MalformedEnvelope)
-}
-
-fn decode_credential(plaintext: &[u8]) -> Result<OfficialCredential, CredentialCipherError> {
-    let (access, remainder) = decode_part(plaintext)?;
-    let (refresh, trailing) = decode_part(remainder)?;
-    if !trailing.is_empty() {
-        return Err(CredentialCipherError::MalformedEnvelope);
-    }
-    let access_token =
-        String::from_utf8(access.to_vec()).map_err(|_| CredentialCipherError::MalformedEnvelope)?;
-    let refresh_token = String::from_utf8(refresh.to_vec())
-        .map_err(|_| CredentialCipherError::MalformedEnvelope)?;
-    Ok(OfficialCredential {
-        access_token,
-        refresh_token,
-    })
-}
-
-fn decode_part(input: &[u8]) -> Result<(&[u8], &[u8]), CredentialCipherError> {
-    let Some((length, remainder)) = input.split_first_chunk::<4>() else {
-        return Err(CredentialCipherError::MalformedEnvelope);
-    };
-    let length = usize::try_from(u32::from_be_bytes(*length))
-        .map_err(|_| CredentialCipherError::MalformedEnvelope)?;
-    if remainder.len() < length {
-        return Err(CredentialCipherError::MalformedEnvelope);
-    }
-    Ok(remainder.split_at(length))
-}
-
-impl CredentialEnvelope {
-    /// Reconstructs an encrypted envelope loaded from service-owned durable storage.
-    #[must_use]
-    pub fn from_ciphertext(ciphertext: Vec<u8>) -> Self {
-        Self { ciphertext }
-    }
-    /// Returns the persisted encrypted representation.
-    #[must_use]
-    pub fn ciphertext(&self) -> &[u8] {
-        &self.ciphertext
-    }
-}
-
-impl OfficialCredential {
-    /// Returns the access token only for the official adapter boundary.
-    #[must_use]
-    pub fn access_token(&self) -> &str {
-        &self.access_token
-    }
-
-    /// Returns the refresh token only for the official adapter boundary.
-    #[must_use]
-    pub fn refresh_token(&self) -> &str {
-        &self.refresh_token
-    }
+async fn audit(
+    connection: &mut PgConnection,
+    account_id: Uuid,
+    event_kind: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into threads_archive.credential_audit (audit_id, account_id, event_kind) \
+         values ($1, $2, $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(account_id)
+    .bind(event_kind)
+    .execute(connection)
+    .await?;
+    Ok(())
 }

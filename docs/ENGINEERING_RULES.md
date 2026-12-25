@@ -7,15 +7,13 @@ still binds the change that adds the behaviour.
 
 ## Official account and OAuth
 
-The product does not offer this lane. The rules bind the code that exists.
-
 - Implement only what the supported API and the granted scopes allow: the connected identity, the
-  user's own posts and replies, and available interactions or insights. Publishing needs separate
+  user's own posts, and replies, interactions or insights with their own permission. Publishing needs separate
   authorization and an explicit product scope.
 - Request the minimum scopes. Record the granted scopes and the capability state of each account.
 - Do not claim a complete account history unless the API traversal is complete and verified.
-- Validate the OAuth `state`, the binding of the callback to the user, the redirect URI, and the
-  PKCE or nonce requirements of the flow, and the shape of the token response.
+- Validate the OAuth `state`, the redirect URI, and the shape of the token response. Meta documents no
+  PKCE for Threads.
 - Record the provider account ID, the granted scopes, expiry, refresh, revocation and
   reauthorization.
 - Detect a lost scope or capability, and move the connection to an explicit degraded or
