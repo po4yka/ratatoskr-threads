@@ -185,10 +185,10 @@ async fn parser_omission_never_deletes_existing_capture_or_source() {
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at, accepted_at) \
          values ($1, $2, $3, 'omission-capture', 'https://www.threads.net/@safe/post/omission', \
           'https://threads.net/@safe/post/omission', 'data_export', 'export_observation', \
-          'browser_extension', now())",
+          'browser_extension', now(), now())",
     )
     .bind(uuid::Uuid::now_v7())
     .bind(owner)

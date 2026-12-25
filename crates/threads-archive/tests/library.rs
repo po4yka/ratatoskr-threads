@@ -20,11 +20,11 @@ const FILL: &str = "
     from generate_series(1, 4000) n;
     insert into threads_archive.captures
         (capture_id, post_id, user_ref, canonical_url, original_url, idempotency_key, acquisition_method,
-         saved_authority, client_source, post_text, captured_at)
+         saved_authority, client_source, post_text, captured_at, accepted_at)
     select md5('capture' || n)::uuid, md5('post' || n)::uuid, md5('owner' || n % 4)::uuid,
            'https://www.threads.net/@author/post/Plan' || n, 'https://www.threads.net/', n::text,
            'browser_extension', 'explicit_user_capture', 'browser_extension', 'Words',
-           timestamptz '2026-01-01Z' + n * interval '1 minute'
+           timestamptz '2026-01-01Z' + n * interval '1 minute', timestamptz '2026-01-01Z' + n * interval '1 minute'
     from generate_series(1, 4000) n;
     insert into threads_archive.library_posts
         (source_id, user_ref, provider_post_id, permalink, collected_at)

@@ -31,13 +31,13 @@ connected never reaches the fact.
 | Text | Wins when |
 |---|---|
 | Official API | the API gave a text for the post of an account of the owner |
-| Data Export | there is no text of the official API, and [the time of the export](data-export-import.md#the-time-of-an-export) is not before the newest text of the browser |
-| Browser | there is no text of the official API, and none of a newer export. The newest `captured_at` wins, and an older one is history |
+| Data Export | there is no text of the official API, and [the time of the export](data-export-import.md#the-time-of-an-export) is not before the time at which Platform accepted the current text of the browser |
+| Browser | there is no text of the official API, and none of a newer export. The text that Platform [accepted last](explicit-capture-intake.md#provenance) wins, and an older one is history |
 
 - A capture without a text never removes a known text. The snapshot then has the known text.
-- Knowledge takes the version with the later `captured_at` as the current one. A snapshot whose text comes from
-  the official API or an export therefore has the time of the newest evidence of any kind. Otherwise a link that was
-  saved after the export was made would hide the text.
+- `captured_at` is the time of the evidence that the snapshot shows: the answer of the official API, the time of the
+  export, or the capture time that the device stated. It can be before the one of an earlier fact. Knowledge takes the
+  fact with the latest `event_id` as the current one.
 - A snapshot with a text is `complete`. One without a text is `partial`, with the warning
   `social.source.text_not_available`, and gives a consumer a saved link and nothing to analyse.
 - The content digest covers the text. A change of the provenance alone gives the same digest,

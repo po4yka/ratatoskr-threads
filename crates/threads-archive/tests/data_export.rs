@@ -12,7 +12,7 @@ mod common;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use ratatoskr_identifiers::{TenantRef, UserId};
+use ratatoskr_identifiers::{TenantRef, UserId, WireTimestamp};
 use ratatoskr_operation_contracts::OperationReported;
 use ratatoskr_service_runtime::{Disposition, Incoming, Processor as _};
 use serde_json::{Value, json};
@@ -171,11 +171,17 @@ impl Archive {
 
     /// Delivers a capture of the post [`CAPTURED_CODE`] at a second after [`SAVED_AT`].
     async fn capture(&self, second: i64, text: Option<&str>) {
+        self.capture_by(second, second, text).await;
+    }
+
+    /// The same, when the clock of the browser says `clock`.
+    async fn capture_by(&self, second: i64, clock: i64, text: Option<&str>) {
         let mut command = common::threads_command(Uuid::now_v7());
         command.tenant_id = Some(TenantRef::of_user(UserId(self.owner)));
+        command.issued_at = WireTimestamp::parse(&at(second)).expect("a wire time");
         command
             .payload
-            .insert("captured_at".to_owned(), at(second).into());
+            .insert("captured_at".to_owned(), at(clock).into());
         if let Some(text) = text {
             command.payload.insert("text".to_owned(), text.into());
         }
@@ -628,9 +634,29 @@ async fn the_newer_of_two_texts_wins() {
     archive.end().await;
 }
 
-/// Knowledge ignores a fact that is older than the last one, so a text must not come before a link.
 #[tokio::test]
-async fn a_text_is_not_dated_before_what_was_already_said() {
+async fn a_browser_clock_that_runs_ahead_does_not_hide_a_newer_export() {
+    let archive = Archive::new().await;
+    archive
+        .capture_by(10, 10 + 86_400, Some("Shown at 10"))
+        .await;
+    archive
+        .import_posts(&[post(CAPTURED_CODE, "Exported at 20", 20)])
+        .await;
+    archive.publish_all().await;
+    let fact = archive.last_fact().await;
+    assert_eq!(fact["text"], "Exported at 20");
+    assert_eq!(fact["captured_at"], at(20));
+    assert_eq!(
+        archive.shown_text().await.as_deref(),
+        Some("Exported at 20")
+    );
+    archive.end().await;
+}
+
+/// Knowledge orders the facts by their identifiers, so the time only says when the text was seen.
+#[tokio::test]
+async fn a_fact_has_the_time_of_the_evidence_that_it_shows() {
     let archive = Archive::new().await;
     archive.capture(50, None).await;
     assert_eq!(archive.last_fact().await["captured_at"], at(50));
@@ -640,7 +666,7 @@ async fn a_text_is_not_dated_before_what_was_already_said() {
     archive.publish_all().await;
     let fact = archive.last_fact().await;
     assert_eq!(fact["text"], "Exported at 5");
-    assert_eq!(fact["captured_at"], at(50));
+    assert_eq!(fact["captured_at"], at(5));
     assert_eq!(fact["permalink"], common::PERMALINK);
     archive.end().await;
 }

@@ -288,7 +288,7 @@ struct Shown {
     text: Option<String>,
     acquisition: AcquisitionMethod,
     saved_authority: SavedAuthority,
-    /// Knowledge orders the texts of a source by this time.
+    /// When this evidence was observed. It orders nothing: for a capture, the device states it.
     observed_at: DateTime<Utc>,
     /// The kind of the raw object behind the evidence. A capture has none.
     raw_kind: Option<&'static str>,
@@ -296,33 +296,21 @@ struct Shown {
 }
 
 /// Chooses the evidence. A text of the official API wins. Between a data export and a browser of the
-/// owner, the newer text wins.
+/// owner, the newer text wins, and the time at which Platform accepted a capture is its age.
 fn choose(evidence: &OwnerEvidence, post_id: Uuid) -> Result<Shown, PublishError> {
-    // Knowledge passes over a fact that is older than the last one. A text of the provider can come
-    // after a capture that is newer, so it takes the time of the newest evidence.
-    let newest = [
-        evidence.official_at,
-        evidence.exported_at,
-        evidence.shown_at,
-        evidence.saved_at,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .ok_or(PublishError::NothingToPublish(post_id))?;
-    let official = evidence.official_at.map(|_| Shown {
+    let official = evidence.official_at.map(|at| Shown {
         text: evidence.official_text.clone(),
         acquisition: AcquisitionMethod::OfficialApi,
         saved_authority: SavedAuthority::AuthoritativePlatformState,
-        observed_at: newest,
+        observed_at: at,
         raw_kind: Some("api_response"),
         availability: UpstreamAvailability::Available,
     });
-    let exported = evidence.exported_at.map(|_| Shown {
+    let exported = evidence.exported_at.map(|at| Shown {
         text: evidence.export_text.clone(),
         acquisition: AcquisitionMethod::DataExport,
         saved_authority: SavedAuthority::ExportObservation,
-        observed_at: newest,
+        observed_at: at,
         raw_kind: Some("export_archive"),
         // Threads keeps the link of a post that is gone, and then without its text.
         availability: if evidence.export_text.is_some() {
@@ -360,7 +348,7 @@ fn choose(evidence: &OwnerEvidence, post_id: Uuid) -> Result<Shown, PublishError
         })
         .transpose()?;
 
-    let [first, second] = if evidence.shown_at > evidence.exported_at {
+    let [first, second] = if evidence.shown_accepted_at > evidence.exported_at {
         [shown, exported]
     } else {
         [exported, shown]

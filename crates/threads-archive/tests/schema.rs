@@ -44,8 +44,8 @@ const INSERT_CAPTURE: &str = "with post as (insert into threads_archive.posts \
         'share_extension', 'explicit_user_capture', 'unknown') returning post_id) \
      insert into threads_archive.captures \
      (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
-      saved_authority, client_source, post_id, captured_at) \
-     select $1, $2, $3, $4, $5, $6, $7, $8, post_id, now() from post";
+      saved_authority, client_source, post_id, captured_at, accepted_at) \
+     select $1, $2, $3, $4, $5, $6, $7, $8, post_id, now(), now() from post";
 
 const INSERT_POST: &str = "insert into threads_archive.posts \
      (post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
