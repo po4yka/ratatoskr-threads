@@ -10,8 +10,14 @@ The token is used for one purpose: to [read the own posts](own-account-sync.md).
 - The account of the user has the role **Threads Tester** in the app and accepted it in the settings of
   Threads. Then the user can give the permission without an App Review.
 - The profile of the user is public. Meta keeps the grant of a private profile for 90 days, and a refresh
-  does not extend it: the user has to connect again before the 90 days end.
-- From 2027-03-22 only the public profile of an adult can use the API. A connection of any other account ends then.
+  does not extend it, although it succeeds. The refusal after 90 days is normal there: the user gets the
+  notification and connects again.
+- From 2027-03-22 only the public profile of an adult can use the API. Meta takes the tokens of every other
+  account back, and such an account cannot be connected
+  ([changelog of 2026-12-22](https://developers.facebook.com/documentation/threads/changelog)).
+
+Two things are not proven before the first real connection, because no page of Meta says them: that an account
+without a professional profile works, and that the listing answers for a private profile.
 
 ## Configuration
 
@@ -74,7 +80,7 @@ Meta documents no call that takes a permission back, so the command says to remo
 - The account gets the state `reauthorization_required` when Meta refuses the token or the permission (codes
   10, 102, 190 and 200 to 299, or a `401`), when the token expired, or when it does not open with the key.
 - In one transaction the token is deleted, the state and the audit change, and one
-  `platform.notification.raised.v1` for the user is queued, with the class `operation_failed`. No second one follows, because no
+  `platform.notification.raised.v1` for the user is queued, with the class `operation_failed`. It names the account and says to connect it again. No second one follows, because no
   run takes place without a token. After a new `connect`, a new refusal is a new notification.
 - An answer about a token that was replaced in the meantime changes nothing.
 - The process and its readiness are not affected.

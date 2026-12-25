@@ -13,18 +13,32 @@ use uuid::Uuid;
 
 use crate::outbox;
 
-/// Queues the notification that Threads refused the connection of `owner`, in the transaction that
+/// Queues the notification that Threads refused the account `username` of `owner`, in the transaction that
 /// stores the refusal. So one refusal has one notification, however often the bus delivers it.
 pub(crate) async fn connection_refused(
     connection: &mut PgConnection,
     owner: Uuid,
+    username: &str,
 ) -> Result<(), sqlx::Error> {
-    let envelope = envelope(owner).map_err(sqlx::Error::Encode)?;
+    let envelope = envelope(owner, username).map_err(sqlx::Error::Encode)?;
     outbox::enqueue(connection, &envelope).await
 }
 
-fn envelope(owner: Uuid) -> Result<EventEnvelope, Box<dyn std::error::Error + Send + Sync>> {
+fn envelope(
+    owner: Uuid,
+    username: &str,
+) -> Result<EventEnvelope, Box<dyn std::error::Error + Send + Sync>> {
     let id = Uuid::now_v7();
+    // The name comes from the provider. One that is no Threads name must not stop the refusal.
+    let known = (1..=64).contains(&username.len())
+        && username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'));
+    let account = if known {
+        format!("your account @{username}")
+    } else {
+        "your account".to_owned()
+    };
     let event_id = Uuid::now_v7();
     let payload = NotificationRaised {
         notification_id: NotificationId(id),
@@ -32,10 +46,10 @@ fn envelope(owner: Uuid) -> Result<EventEnvelope, Box<dyn std::error::Error + Se
         class: NotificationClass::OperationFailed,
         recipient: TenantRef::of_user(UserId(owner)),
         title: SafeMessage::parse("Threads needs a new connection")?,
-        message: Some(SafeMessage::parse(
-            "Threads no longer accepts the connection of your account. Your new posts are not \
-             read until the account is connected again.",
-        )?),
+        message: Some(SafeMessage::parse(&format!(
+            "Threads no longer accepts the connection of {account}. Ask the operator to connect it \
+             again. Until then your new posts are not read.",
+        ))?),
         operation_ref: None,
         analysis_ref: None,
         priority_hint: None,

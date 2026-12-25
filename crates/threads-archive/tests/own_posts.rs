@@ -284,11 +284,15 @@ async fn the_listing_asks_as_documented_and_later_only_for_what_is_new() {
     }
     assert_eq!(first[1].members["after"], "2");
 
+    let day_before = archive
+        .text(
+            "select floor(extract(epoch from listed_at - interval '1 day'))::bigint::text \
+             from threads_archive.account_sync_checkpoints",
+        )
+        .await;
     archive.run().await;
     let requests = archive.fake.requests(LISTING);
-    let since = requests[4].members["since"].parse::<i64>().expect("a time");
-    let age = Utc::now().timestamp() - since;
-    assert!((86_400..86_400 + 120).contains(&age), "{age}");
+    assert_eq!(requests[4].members["since"], day_before);
     archive.drop().await;
 }
 
@@ -349,22 +353,22 @@ async fn a_captured_own_post_keeps_its_capture_and_gets_the_text_of_the_provider
 
 #[tokio::test]
 async fn an_edit_is_a_new_fact_and_a_missing_text_erases_nothing() {
-    let archive = Archive::connected(vec![text_post("Edit", &recent(), "First words")]).await;
+    let archive = Archive::connected(vec![text_post("Edit", RECENT, "First words")]).await;
     archive.run().await;
     archive
         .fake
-        .set_posts(vec![text_post("Edit", &recent(), "Second words")]);
+        .set_posts(vec![text_post("Edit", RECENT, "Second words")]);
     archive.run().await;
     let updated = archive.queued(UPDATED).await;
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0]["source"]["text"], "Second words");
 
-    let mut silent = text_post("Edit", &recent(), "");
+    let mut silent = text_post("Edit", RECENT, "");
     silent.as_object_mut().expect("an object").remove("text");
     archive.fake.set_posts(vec![silent.clone()]);
     assert_eq!(archive.run().await, Some(completed(0)));
     // Another member of the same post changes, and the text is still missing.
-    silent["timestamp"] = recent().replace(":00:00", ":00:01+0000").into();
+    silent["timestamp"] = "2099-08-01T06:30:01+0000".into();
     archive.fake.set_posts(vec![silent]);
     assert_eq!(archive.run().await, Some(completed(1)));
     let updated = archive.queued(UPDATED).await;
@@ -377,10 +381,8 @@ async fn an_edit_is_a_new_fact_and_a_missing_text_erases_nothing() {
     archive.drop().await;
 }
 
-/// The start of the hour, so that two calls in one test give the same time.
-fn recent() -> String {
-    Utc::now().format("%Y-%m-%dT%H:00:00").to_string()
-}
+/// A time that no later listing leaves out, whatever the clock says.
+const RECENT: &str = "2099-08-01T06:30:00";
 
 #[tokio::test]
 async fn an_odd_item_does_not_hide_the_others() {
@@ -425,6 +427,12 @@ async fn a_refused_token_stops_the_runs_and_tells_the_user_once() {
     let raised: NotificationRaised =
         serde_json::from_value(raised[0].clone()).expect("the contract accepts it");
     assert_eq!(raised.recipient, TenantRef::of_user(UserId(archive.owner)));
+    assert_eq!(raised.operation_ref, None);
+    let message = raised.message.expect("a message").to_string();
+    assert!(
+        message.contains("@author") && message.contains("connect it again"),
+        "which account, and what to do: {message}"
+    );
     let all = archive.everything().await;
     assert!(!all.contains("SECRET PROVIDER MESSAGE"));
 

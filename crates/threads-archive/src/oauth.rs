@@ -372,16 +372,16 @@ impl AccountStore {
         if !take_credential(&mut transaction, account_id, credential_id).await? {
             return Ok(());
         }
-        let owner: Uuid = sqlx::query_scalar(
+        let (owner, username): (Uuid, String) = sqlx::query_as(
             "update threads_archive.accounts \
              set connection_status = 'reauthorization_required', updated_at = now() \
-             where account_id = $1 returning user_ref",
+             where account_id = $1 returning user_ref, username",
         )
         .bind(account_id)
         .fetch_one(&mut *transaction)
         .await?;
         audit(&mut transaction, account_id, "reauthorization_required").await?;
-        notifications::connection_refused(&mut transaction, owner).await?;
+        notifications::connection_refused(&mut transaction, owner, &username).await?;
         transaction.commit().await
     }
 
