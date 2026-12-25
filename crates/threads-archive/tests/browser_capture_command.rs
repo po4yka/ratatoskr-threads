@@ -99,16 +99,8 @@ fn threads_consumer_accepts_only_threads_browser_capture_with_closed_provenance(
 
 #[test]
 fn no_other_acquisition_than_the_two_of_the_command_is_accepted() {
-    use AcquisitionMethod::{
-        DataExport, LegacyImport, OfficialApi, PublicResolution, ShareExtension,
-    };
-    for method in [
-        DataExport,
-        LegacyImport,
-        OfficialApi,
-        PublicResolution,
-        ShareExtension,
-    ] {
+    use AcquisitionMethod::{DataExport, OfficialApi, PublicResolution, ShareExtension};
+    for method in [DataExport, OfficialApi, PublicResolution, ShareExtension] {
         let command = command_by(method, SocialCaptureProvider::Threads, PERMALINK);
         assert!(
             BrowserCaptureCommand::parse(&command).is_err(),

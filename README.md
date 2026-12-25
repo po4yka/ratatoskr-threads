@@ -71,11 +71,11 @@ The service does not use user passwords, server-side browser cookies, hidden boo
 Every source records how it was acquired and what it proves:
 
 ```text
-acquisition = OfficialApi | ShareExtension | BrowserExtension | SentLink | TelegramCapture | PublicResolution | DataExport | LegacyImport
-saved_authority = ExplicitUserCapture | AuthoritativePlatformState | ExportObservation | LegacyObservation
+acquisition = OfficialApi | ShareExtension | BrowserExtension | SentLink | PublicResolution | DataExport
+saved_authority = ExplicitUserCapture | AuthoritativePlatformState | ExportObservation
 ```
 
-The saved-authority vocabulary equals the published `ratatoskr-social-contracts` grammar value for value; `TelegramCapture` is the documented Threads extension (see `docs/CAPABILITY_MATRIX.md`). What each acquisition mode may prove is fixed by its authority ceiling in the capability matrix.
+Both vocabularies equal the published `ratatoskr-social-contracts` grammar value for value. What each acquisition mode may prove is fixed by its authority ceiling in the capability matrix.
 
 A typical captured post is represented as:
 
@@ -120,8 +120,8 @@ export_reprocessing_items
 ```
 
 The schema vocabulary is already enforced: acquisition methods (`official_api | share_extension | browser_extension |
-sent_link | telegram_capture | public_resolution | data_export | legacy_import`) and saved authorities
-(`explicit_user_capture | export_observation | authoritative_platform_state | legacy_observation`)
+sent_link | public_resolution | data_export`) and saved authorities
+(`explicit_user_capture | export_observation | authoritative_platform_state`)
 are closed CHECK constraints aligned with the published social-contract grammar, so a capture
 cannot be stored as native Saved-list state. Large export archives, raw API
 responses, and unknown provider records are stored in the content-addressed BlobStore.

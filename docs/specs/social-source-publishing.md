@@ -54,9 +54,6 @@ connected never reaches the fact.
 | Data Export | `data_export` | `export_observation` |
 | Explicit capture | the method of the capture | `explicit_user_capture` |
 
-- The published contract has no value for `telegram_capture`. A capture with that method fails at
-  publication; the service never relabels it.
-
 ## Local removal
 
 - When a capture or connection deletion removes the owner's last live holding of a source, one

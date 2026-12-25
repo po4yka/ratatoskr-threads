@@ -73,12 +73,6 @@ fn every_documented_lane_pair_builds_a_validated_request() {
             "https://www.threads.net/@user/post/LiNk",
             "https://www.threads.net/@user/post/LiNk",
         ),
-        (
-            CaptureMethod::TelegramCapture,
-            ClientSource::Telegram,
-            "https://threads.net/@tg.user/post/t9Code",
-            "https://www.threads.net/@tg.user/post/t9Code",
-        ),
     ];
     for (method, client, raw, expected_canonical) in lanes {
         let request = request_for(method, client, "lane-pair-key", raw, None);
@@ -102,23 +96,18 @@ fn a_mismatched_pairing_is_refused_naming_the_pairing_rule() {
     let refusals = [
         (
             CaptureMethod::BrowserExtension,
-            ClientSource::Telegram,
+            ClientSource::SentLink,
             "browser_extension must pair with browser_extension",
         ),
         (
             CaptureMethod::ShareExtension,
-            ClientSource::Telegram,
+            ClientSource::SentLink,
             "share_extension must pair with a share-target client",
         ),
         (
             CaptureMethod::SentLink,
             ClientSource::BrowserExtension,
             "sent_link must pair with sent_link",
-        ),
-        (
-            CaptureMethod::TelegramCapture,
-            ClientSource::BrowserExtension,
-            "telegram_capture must pair with telegram",
         ),
         (
             CaptureMethod::ShareExtension,
@@ -168,7 +157,7 @@ fn the_stored_record_pins_explicit_user_capture_regardless_of_lane() {
             CaptureMethod::BrowserExtension,
             ClientSource::BrowserExtension,
         ),
-        (CaptureMethod::TelegramCapture, ClientSource::Telegram),
+        (CaptureMethod::SentLink, ClientSource::SentLink),
     ];
     for (method, client) in lanes {
         let request = request_for(method, client, "authority-key", RAW, Some("keep"));

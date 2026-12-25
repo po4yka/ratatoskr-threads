@@ -3,20 +3,19 @@
 //!
 //! Every wire value here equals, value for value, both a `threads_archive`
 //! CHECK vocabulary and the serde representation of the published
-//! `ratatoskr-social-contracts` crate at revision `fb88f94`; the tests in
+//! `ratatoskr-social-contracts` crate at the pinned revision; the tests in
 //! `tests/capability.rs` pin all three together.
 
 /// One way a source can enter this bounded context.
 ///
-/// The inventory is closed: five modes covering every ingestion lane the
-/// service may ever operate, with `LegacyImport` carrying monolith migration
-/// and `ExplicitCapture` owning all three client lanes (share extensions,
-/// browser extension, Telegram). Adding a mode means adding a lane and an
+/// The inventory is closed: four modes covering every ingestion lane the
+/// service may ever operate, with `ExplicitCapture` owning all client lanes (share
+/// extensions, browser extension, sent link). Adding a mode means adding a lane and an
 /// alignment entry, never silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AcquisitionMode {
     /// The user pushed a Threads URL into Ratatoskr through a share target,
-    /// the browser extension, or Telegram.
+    /// the browser extension, or a link sent to Platform.
     ExplicitCapture,
     /// Content was resolved through the public metadata surface. The contract has the value; no lane
     /// of this service produces it.
@@ -26,39 +25,32 @@ pub enum AcquisitionMode {
     OwnAccountSync,
     /// Records were parsed out of a Threads Data Export the user supplied.
     DataExport,
-    /// Records were carried over from the retired monolith.
-    LegacyImport,
 }
 
 impl AcquisitionMode {
     /// Every acquisition mode, exactly the declared inventory.
-    pub const ALL: [AcquisitionMode; 5] = [
+    pub const ALL: [AcquisitionMode; 4] = [
         AcquisitionMode::ExplicitCapture,
         AcquisitionMode::PublicResolution,
         AcquisitionMode::OwnAccountSync,
         AcquisitionMode::DataExport,
-        AcquisitionMode::LegacyImport,
     ];
 
     /// The capability matrix answer for this mode: the mode's support status
-    /// and its authority ceiling. A lane reports `Planned` until the plan item
-    /// implementing it flips its status with a reviewed test change.
+    /// and its authority ceiling.
     #[must_use]
     pub fn capability(self) -> ModeCapability {
         let authority_ceiling = match self {
             Self::ExplicitCapture | Self::PublicResolution => SavedAuthority::ExplicitUserCapture,
             Self::OwnAccountSync => SavedAuthority::AuthoritativePlatformState,
             Self::DataExport => SavedAuthority::ExportObservation,
-            Self::LegacyImport => SavedAuthority::LegacyObservation,
         };
         let status = match self {
-            // Legacy migration has no dedicated item yet and stays `Planned`.
             Self::ExplicitCapture | Self::OwnAccountSync | Self::DataExport => {
                 SupportStatus::Supported
             }
             // The owner decided on 2026-12-25 that a capture causes no request to the provider.
             Self::PublicResolution => SupportStatus::NotSupported,
-            Self::LegacyImport => SupportStatus::Planned,
         };
         ModeCapability {
             mode: self,
@@ -70,16 +62,13 @@ impl AcquisitionMode {
 
 /// Whether a capability can be exercised today.
 ///
-/// `Planned` names a lane the repository intends to build; flipping a status to
-/// `Supported` is a deliberate, tested change made by the plan item that lands
-/// the implementation. `NotSupported` states a provider limitation honestly
-/// instead of leaving it silent.
+/// Flipping a status to `Supported` is a deliberate, tested change made with
+/// the implementation. `NotSupported` states a limitation honestly instead of
+/// leaving it silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SupportStatus {
     /// Implemented and exercisable in this service today.
     Supported,
-    /// Planned by an open implementation item; not exercisable yet.
-    Planned,
     /// No supported provider surface exists, or the service deliberately does not use it.
     NotSupported,
 }
@@ -87,7 +76,7 @@ pub enum SupportStatus {
 /// What a saved-state claim is worth.
 ///
 /// Mirrors the `SavedAuthority` vocabulary of `ratatoskr-social-contracts`
-/// (`crates/social-contracts/src/vocabulary.rs`, revision `fb88f94`); the
+/// (`crates/social-contracts/src/vocabulary.rs`, at the pinned revision); the
 /// alignment test pins the two sets together. An explicit capture proves the
 /// user saved an item to Ratatoskr, never membership in a native Threads
 /// Saved list, which no supported surface exposes.
@@ -99,8 +88,6 @@ pub enum SavedAuthority {
     ExplicitUserCapture,
     /// A provider export shows the item was saved at some point, without live authority.
     ExportObservation,
-    /// Migrated from the retired monolith; worth what that record was worth.
-    LegacyObservation,
 }
 
 impl SavedAuthority {
@@ -112,7 +99,6 @@ impl SavedAuthority {
             Self::AuthoritativePlatformState => "authoritative_platform_state",
             Self::ExplicitUserCapture => "explicit_user_capture",
             Self::ExportObservation => "export_observation",
-            Self::LegacyObservation => "legacy_observation",
         }
     }
 }
@@ -132,21 +118,16 @@ impl ModeCapability {
     /// The closed wire vocabulary this mode produces, as stored provenance
     /// values shared with the schema CHECKs and the contract serde
     /// representations. Each contract acquisition method belongs to exactly
-    /// one mode; `telegram_capture` is the documented Threads extension owned
-    /// by explicit capture.
+    /// one mode.
     #[must_use]
     pub fn wire_methods(&self) -> &'static [&'static str] {
         match self.mode {
-            AcquisitionMode::ExplicitCapture => &[
-                "share_extension",
-                "browser_extension",
-                "sent_link",
-                "telegram_capture",
-            ],
+            AcquisitionMode::ExplicitCapture => {
+                &["share_extension", "browser_extension", "sent_link"]
+            }
             AcquisitionMode::PublicResolution => &["public_resolution"],
             AcquisitionMode::OwnAccountSync => &["official_api"],
             AcquisitionMode::DataExport => &["data_export"],
-            AcquisitionMode::LegacyImport => &["legacy_import"],
         }
     }
 }
