@@ -19,7 +19,7 @@
 //! original input text byte-for-byte next to the canonical permalink.
 //!
 //! The `/t/<code>` short form is refused at intake because resolving it
-//! requires the public-resolution lane; nothing here performs network I/O.
+//! requires a request to Threads, which no capture makes; nothing here performs network I/O.
 //!
 //! The entry point is [`std::convert::TryFrom<&str>`] for
 //! [`CanonicalizedUrl`]; every input outside the documented grammar is refused
@@ -227,8 +227,8 @@ pub enum PermalinkError {
     TooLong(usize),
     /// The `/t/<code>` short form cannot be canonicalized textually.
     #[error(
-        "/t/<code> short form is unsupported at intake; resolving it requires the \
-            public-resolution lane"
+        "/t/<code> short form is unsupported at intake; resolving it requires a \
+            request to Threads"
     )]
     ShortFormUnsupported,
 }

@@ -5,7 +5,7 @@ Required tests:
 - OAuth binding, credentials, refresh/revoke, scopes, capability drift, and write consent.
 - Permalink classification/canonicalization and malicious URLs.
 - Post/reply/quote/repost/thread-root normalization, missing nodes, duplicate edges, and cycles.
-- Explicit capture idempotency/provenance and public/private/deleted/unsupported resolution.
+- Explicit capture idempotency/provenance, its text, and the end of every operation.
 - Safe Data Export import: schema versions, zip/path/decompression limits, unknown records, duplicates, partial assets.
 - Optional publishing/reply idempotency and error/audit matrix.
 - Missing-data versus deletion semantics, privacy deletion, schema initialization, outbox/inbox replay, no-secret/content logging.
@@ -32,12 +32,9 @@ than leaving the gap to be discovered.
 
 ## Item 9 suites
 
-- `media_retention`: default metadata-only, full eligibility matrix, verified promotion, shared
-  references, and retryable digest-bound deletion.
+- `blob_deletion`: retryable digest-bound deletion.
 - `privacy_deletion` plus `social_publishing`: exact storage enumeration, owner refusal, preview/apply
   fidelity, duplicate/final/connection behavior, replay, and late Knowledge completion guard.
-- `re_resolution_jobs`: deterministic due selection, every finite pre-I/O budget, unchanged refresh,
-  and deletion-between-selection-and-claim.
 - `data_export_reprocessing` and service `reprocess_export`: receipt/parser refusal, dry-run/apply
   fidelity and zero mutation, resume/replay, omission preservation, stdout/stderr/exits/broken pipe.
 

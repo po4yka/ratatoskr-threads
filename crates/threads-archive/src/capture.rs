@@ -1,5 +1,4 @@
-//! Explicit capture intake: validated requests, stored capture records, and
-//! truthful unavailability observations.
+//! Explicit capture intake: validated requests and stored capture records.
 //!
 //! A validated [`CaptureRequest`] carries everything one explicit capture
 //! needs and nothing it may claim: the owner, an idempotency key, the raw URL
@@ -21,15 +20,11 @@ use uuid::Uuid;
 
 use crate::capability::SavedAuthority;
 use crate::database::{Database, PersistenceError};
+use crate::library;
 use crate::permalink::{CanonicalizedUrl, Permalink, PermalinkError};
-use crate::{library, publishing};
 
 /// The longest idempotency key intake accepts, in bytes.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
-
-/// The longest single unavailability-observation field intake accepts, in
-/// bytes.
-const MAX_OBSERVATION_FIELD_LEN: usize = 128;
 
 /// Enforces the documented method/client pairing rule.
 fn ensure_paired(
@@ -67,17 +62,6 @@ fn ensure_key_bounded(idempotency_key: &str) -> Result<(), CaptureError> {
     }
 }
 
-/// Enforces one observation-field size rule; `field` names the field in the
-/// refusal so callers can fix inputs one defect at a time.
-fn ensure_observation_field_bounded(field: &'static str, value: &str) -> Result<(), CaptureError> {
-    let len = value.len();
-    if len == 0 || len > MAX_OBSERVATION_FIELD_LEN {
-        Err(CaptureError::InvalidObservationField { field, len })
-    } else {
-        Ok(())
-    }
-}
-
 fn parse_capture_method(value: &str) -> Option<CaptureMethod> {
     match value {
         "share_extension" => Some(CaptureMethod::ShareExtension),
@@ -95,16 +79,6 @@ fn parse_client_source(value: &str) -> Option<ClientSource> {
         "browser_extension" => Some(ClientSource::BrowserExtension),
         "sent_link" => Some(ClientSource::SentLink),
         "telegram" => Some(ClientSource::Telegram),
-        _ => None,
-    }
-}
-
-fn parse_capture_status(value: &str) -> Option<CaptureStatus> {
-    match value {
-        "accepted" => Some(CaptureStatus::Accepted),
-        "resolved" => Some(CaptureStatus::Resolved),
-        "unavailable" => Some(CaptureStatus::Unavailable),
-        "failed" => Some(CaptureStatus::Failed),
         _ => None,
     }
 }
@@ -184,35 +158,6 @@ impl ClientSource {
     }
 }
 
-/// The lifecycle state of a stored capture.
-///
-/// Every value equals the `captures.status` CHECK vocabulary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CaptureStatus {
-    /// Stored and awaiting resolution outcome.
-    Accepted,
-    /// Resolved into a provider post representation.
-    Resolved,
-    /// Evidence-backed unavailability was recorded against the capture.
-    Unavailable,
-    /// Intake or resolution failed terminally.
-    Failed,
-}
-
-impl CaptureStatus {
-    /// The `snake_case` wire value stored in the `status` column, equal to
-    /// the schema CHECK vocabulary value for value.
-    #[must_use]
-    pub const fn wire_value(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::Resolved => "resolved",
-            Self::Unavailable => "unavailable",
-            Self::Failed => "failed",
-        }
-    }
-}
-
 /// Why intake refused one capture request.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -240,14 +185,6 @@ pub enum CaptureError {
         /// The offending key length in bytes.
         len: usize,
     },
-    /// An unavailability-observation field violated its size rule.
-    #[error("observation fields must be 1..=128 bytes ({field} was {len})")]
-    InvalidObservationField {
-        /// Which field broke the rule (`reason_code` or `resolver_version`).
-        field: &'static str,
-        /// The offending field length in bytes.
-        len: usize,
-    },
     /// The submitted URL text failed permalink canonicalization; the wrapped
     /// error names the violated permalink rule.
     #[error("the submitted URL is not a Threads post permalink")]
@@ -255,9 +192,6 @@ pub enum CaptureError {
     /// An archive-owned query behind the capture failed.
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
-    /// No stored capture exists under the referenced id.
-    #[error("no capture exists for id {0}")]
-    UnknownCapture(Uuid),
 }
 
 /// One validated explicit-capture submission.
@@ -365,8 +299,8 @@ pub struct CaptureRecord {
     pub capture_id: Uuid,
     /// The Ratatoskr owner of the capture.
     pub user_ref: Uuid,
-    /// The provider post the capture resolved to, while still open.
-    pub post_id: Option<Uuid>,
+    /// The shared record of the captured post.
+    pub post_id: Uuid,
     /// The caller-supplied deduplication key.
     pub idempotency_key: String,
     /// The canonical permalink of the captured post.
@@ -381,8 +315,6 @@ pub struct CaptureRecord {
     pub saved_authority: SavedAuthority,
     /// The client surface the submission came from.
     pub client_source: ClientSource,
-    /// The lifecycle state of the capture.
-    pub status: CaptureStatus,
     /// The optional user note.
     pub note: Option<String>,
     /// When Ratatoskr accepted the capture; stamped once and never rewritten.
@@ -398,89 +330,22 @@ impl CaptureRecord {
     pub fn accepted(
         request: &CaptureRequest,
         capture_id: Uuid,
+        post_id: Uuid,
         captured_at: DateTime<Utc>,
     ) -> Self {
         Self {
             capture_id,
             user_ref: request.user_ref(),
-            post_id: None,
+            post_id,
             idempotency_key: request.idempotency_key().to_owned(),
             canonical_url: request.canonical_url().clone(),
             original_url: request.raw_url().to_owned(),
             acquisition_method: request.acquisition_method(),
             saved_authority: SavedAuthority::ExplicitUserCapture,
             client_source: request.client_source(),
-            status: CaptureStatus::Accepted,
             note: request.note().map(str::to_owned),
             captured_at,
         }
-    }
-}
-
-/// What intake learned when a captured post could not be resolved.
-///
-/// The variants carry exactly the evidence their class proves: deletion and
-/// privacy observations name the provider state (and become tombstones), a
-/// resolver failure names the resolver that produced nothing (missing output
-/// is never deletion evidence, design decision D6).
-///
-/// Build instances through the validating associated functions
-/// [`UnavailabilityObservation::deleted`],
-/// [`UnavailabilityObservation::private_or_inaccessible`], and
-/// [`UnavailabilityObservation::resolver_failed`]; direct variant
-/// construction bypasses the field-size rules and is not sanctioned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnavailabilityObservation {
-    /// The provider stated or implied the post no longer exists.
-    Deleted {
-        /// Why deletion is claimed, e.g. a provider error code.
-        reason_code: String,
-    },
-    /// The post exists but denies access to this observer.
-    PrivateOrInaccessible {
-        /// Why access is denied, e.g. a provider response marker.
-        reason_code: String,
-    },
-    /// The supported public resolver produced no output; no provider state
-    /// was observed.
-    ResolverFailed {
-        /// The version of the resolver that failed.
-        resolver_version: String,
-    },
-}
-
-impl UnavailabilityObservation {
-    /// Records an observed deletion.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CaptureError::InvalidObservationField`] when `reason_code`
-    /// is empty or longer than 128 bytes.
-    pub fn deleted(reason_code: String) -> Result<Self, CaptureError> {
-        ensure_observation_field_bounded("reason_code", &reason_code)?;
-        Ok(Self::Deleted { reason_code })
-    }
-
-    /// Records an observed private-or-inaccessible state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CaptureError::InvalidObservationField`] when `reason_code`
-    /// is empty or longer than 128 bytes.
-    pub fn private_or_inaccessible(reason_code: String) -> Result<Self, CaptureError> {
-        ensure_observation_field_bounded("reason_code", &reason_code)?;
-        Ok(Self::PrivateOrInaccessible { reason_code })
-    }
-
-    /// Records a resolver failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CaptureError::InvalidObservationField`] when
-    /// `resolver_version` is empty or longer than 128 bytes.
-    pub fn resolver_failed(resolver_version: String) -> Result<Self, CaptureError> {
-        ensure_observation_field_bounded("resolver_version", &resolver_version)?;
-        Ok(Self::ResolverFailed { resolver_version })
     }
 }
 
@@ -494,8 +359,7 @@ pub enum SubmitOutcome {
     Replayed(CaptureRecord),
 }
 
-/// Submits explicit captures and records unavailability observations against
-/// the owned `threads_archive` schema.
+/// Submits explicit captures to the owned `threads_archive` schema.
 #[derive(Debug)]
 pub struct CaptureStore<'a> {
     pool: &'a PgPool,
@@ -527,10 +391,15 @@ impl<'a> CaptureStore<'a> {
     /// fails.
     pub async fn submit(&self, request: &CaptureRequest) -> Result<SubmitOutcome, CaptureError> {
         let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
+        let permalink = request.canonical_url().as_str();
+        let method = request.acquisition_method().wire_value();
+        let post_id = library::ensure_post(&mut transaction, permalink, method)
+            .await
+            .map_err(PersistenceError::Query)?;
         let inserted: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
             "insert into threads_archive.captures \
              (capture_id, user_ref, idempotency_key, canonical_url, original_url, \
-              acquisition_method, saved_authority, client_source, status, note, captured_at) \
+              acquisition_method, saved_authority, client_source, note, post_id, captured_at) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now()) \
              on conflict (user_ref, idempotency_key) do nothing \
              returning capture_id, captured_at",
@@ -538,13 +407,13 @@ impl<'a> CaptureStore<'a> {
         .bind(Uuid::now_v7())
         .bind(request.user_ref())
         .bind(request.idempotency_key())
-        .bind(request.canonical_url().as_str())
+        .bind(permalink)
         .bind(request.raw_url())
-        .bind(request.acquisition_method().wire_value())
+        .bind(method)
         .bind(SavedAuthority::ExplicitUserCapture.wire_value())
         .bind(request.client_source().wire_value())
-        .bind(CaptureStatus::Accepted.wire_value())
         .bind(request.note())
+        .bind(post_id)
         .fetch_optional(&mut *transaction)
         .await
         .map_err(PersistenceError::Query)?;
@@ -560,6 +429,7 @@ impl<'a> CaptureStore<'a> {
             return Ok(SubmitOutcome::Created(CaptureRecord::accepted(
                 request,
                 capture_id,
+                post_id,
                 captured_at,
             )));
         }
@@ -573,154 +443,13 @@ impl<'a> CaptureStore<'a> {
         let record = record_from_row(row.ok_or_else(replayed_row_vanished)?)?;
         Ok(SubmitOutcome::Replayed(record))
     }
-
-    /// Records what intake learned when a captured post could not be
-    /// resolved, mapping evidence classes to honest fallback shapes (design
-    /// decision D6).
-    ///
-    /// An observed deletion or private-or-inaccessible state writes a
-    /// tombstone naming the capture as subject plus a resolution row with
-    /// outcome `unavailable`, and marks the capture `unavailable`. A resolver
-    /// failure writes only a resolution row with outcome `resolver_failed` —
-    /// never a tombstone — because missing output is not deletion evidence;
-    /// the capture stays `accepted`. In every shape the capture's note,
-    /// captured time, original URL text, and canonical permalink survive
-    /// untouched.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CaptureError::UnknownCapture`] when no stored capture
-    /// exists under `capture_id`, and [`CaptureError::Persistence`] when an
-    /// archive-owned query fails.
-    pub async fn record_observation(
-        &self,
-        capture_id: Uuid,
-        observation: &UnavailabilityObservation,
-    ) -> Result<(), CaptureError> {
-        let known: Option<i32> =
-            sqlx::query_scalar("select 1 from threads_archive.captures where capture_id = $1")
-                .bind(capture_id)
-                .fetch_optional(self.pool)
-                .await
-                .map_err(PersistenceError::Query)?;
-        if known.is_none() {
-            return Err(CaptureError::UnknownCapture(capture_id));
-        }
-
-        match observation {
-            UnavailabilityObservation::Deleted { reason_code } => {
-                self.mark_unavailable(capture_id, "deleted", reason_code)
-                    .await
-            }
-            UnavailabilityObservation::PrivateOrInaccessible { reason_code } => {
-                self.mark_unavailable(capture_id, "private_or_inaccessible", reason_code)
-                    .await
-            }
-            UnavailabilityObservation::ResolverFailed { resolver_version } => {
-                sqlx::query(
-                    "insert into threads_archive.capture_resolutions \
-                     (resolution_id, capture_id, outcome, resolver_version, raw_object_id, \
-                      observed_at) \
-                     values ($1, $2, 'resolver_failed', $3, null, now())",
-                )
-                .bind(Uuid::now_v7())
-                .bind(capture_id)
-                .bind(resolver_version)
-                .execute(self.pool)
-                .await
-                .map_err(PersistenceError::Query)?;
-                Ok(())
-            }
-        }
-    }
-
-    /// Writes the tombstone-backed fallback for an evidence-backed provider
-    /// observation: status flip, tombstone naming the capture as subject, and
-    /// the `unavailable` resolution row — in one transaction.
-    async fn mark_unavailable(
-        &self,
-        capture_id: Uuid,
-        availability: &'static str,
-        reason_code: &str,
-    ) -> Result<(), CaptureError> {
-        let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
-        let post_id: Option<Uuid> = sqlx::query_scalar(
-            "select post_id from threads_archive.captures where capture_id = $1 for update",
-        )
-        .bind(capture_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-
-        sqlx::query(
-            "update threads_archive.captures set status = 'unavailable' where capture_id = $1",
-        )
-        .bind(capture_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-
-        if let Some(post_id) = post_id {
-            sqlx::query(
-                "update threads_archive.posts set upstream_status = $2, updated_at = now() \
-                 where post_id = $1",
-            )
-            .bind(post_id)
-            .bind(availability)
-            .execute(&mut *transaction)
-            .await
-            .map_err(PersistenceError::Query)?;
-        }
-
-        sqlx::query(
-            "insert into threads_archive.tombstones \
-             (tombstone_id, post_id, capture_id, availability, reason_code, resolver_version, \
-              observed_at) \
-             values ($1, $2, $3, $4, $5, null, now())",
-        )
-        .bind(Uuid::now_v7())
-        .bind(post_id)
-        .bind(capture_id)
-        .bind(availability)
-        .bind(reason_code)
-        .execute(&mut *transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-
-        if post_id.is_some() {
-            publishing::append_fact(&mut transaction, capture_id)
-                .await
-                .map_err(|error| {
-                    CaptureError::Persistence(PersistenceError::Query(sqlx::Error::Protocol(
-                        error.to_string(),
-                    )))
-                })?;
-        }
-
-        sqlx::query(
-            "insert into threads_archive.capture_resolutions \
-             (resolution_id, capture_id, outcome, resolver_version, raw_object_id, observed_at) \
-             values ($1, $2, 'unavailable', null, null, now())",
-        )
-        .bind(Uuid::now_v7())
-        .bind(capture_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(PersistenceError::Query)?;
-
-        transaction
-            .commit()
-            .await
-            .map_err(|error| CaptureError::Persistence(PersistenceError::Query(error)))
-    }
 }
 
 /// One stored capture row read back for a replay, in schema column order.
 type CaptureRow = (
     Uuid,
     Uuid,
-    Option<Uuid>,
-    String,
+    Uuid,
     String,
     String,
     String,
@@ -734,7 +463,7 @@ type CaptureRow = (
 /// The columns of one stored capture, keyed by owner and idempotency key.
 const REPLAY_QUERY: &str = "select capture_id, user_ref, post_id, idempotency_key, \
      canonical_url, original_url, acquisition_method, saved_authority, client_source, \
-     status, note, captured_at \
+     note, captured_at \
      from threads_archive.captures where user_ref = $1 and idempotency_key = $2";
 
 /// A conflict was recorded but the stored row disappeared before the replay
@@ -760,7 +489,6 @@ fn record_from_row(row: CaptureRow) -> Result<CaptureRecord, CaptureError> {
         acquisition_method,
         saved_authority,
         client_source,
-        status,
         note,
         captured_at,
     ) = row;
@@ -780,9 +508,6 @@ fn record_from_row(row: CaptureRow) -> Result<CaptureRecord, CaptureError> {
     let Some(client_source) = parse_client_source(&client_source) else {
         return Err(vocabulary_error("captures.client_source", &client_source));
     };
-    let Some(status) = parse_capture_status(&status) else {
-        return Err(vocabulary_error("captures.status", &status));
-    };
     let canonicalized = CanonicalizedUrl::try_from(canonical_url.as_str())
         .map_err(|_| vocabulary_error("captures.canonical_url", &canonical_url))?;
 
@@ -796,7 +521,6 @@ fn record_from_row(row: CaptureRow) -> Result<CaptureRecord, CaptureError> {
         acquisition_method,
         saved_authority: SavedAuthority::ExplicitUserCapture,
         client_source,
-        status,
         note,
         captured_at,
     })

@@ -50,6 +50,7 @@ fn command_by(
         provider,
         acquisition,
         saved_authority: SavedAuthority::ExplicitUserCapture,
+        text: None,
         extensions: Extensions::new(),
     };
     let aggregate_id = EntityRef::parse(&format!("operation:{}", payload.operation_id.0))
@@ -205,7 +206,7 @@ async fn threads_command_is_deduplicated_with_capture_provenance_and_queued_oper
 
     let report: serde_json::Value = sqlx::query_scalar(
         "select payload from threads_archive.outbox \
-         where subject = 'evt.platform.operation.reported.v1'",
+         where subject = 'evt.platform.operation.reported.v1' order by position limit 1",
     )
     .fetch_one(database.database.pool())
     .await
@@ -219,11 +220,14 @@ async fn threads_command_is_deduplicated_with_capture_provenance_and_queued_oper
         Disposition::Done,
         "a duplicate is absorbed"
     );
-    let reports: i64 = sqlx::query_scalar("select count(*) from threads_archive.outbox")
+    let queued: i64 = sqlx::query_scalar("select count(*) from threads_archive.outbox")
         .fetch_one(database.database.pool())
         .await
         .expect("counting reports");
-    assert_eq!(reports, 1, "redelivery must not report again");
+    assert_eq!(
+        queued, 3,
+        "two reports and one fact, and a redelivery adds none"
+    );
     let captures: i64 = sqlx::query_scalar("select count(*) from threads_archive.captures")
         .fetch_one(database.database.pool())
         .await
@@ -233,49 +237,21 @@ async fn threads_command_is_deduplicated_with_capture_provenance_and_queued_oper
     database.cleanup().await.expect("cleanup");
 }
 
-/// `operation_id`, `command_id`, `resolution_attempts`, `operation_reported_at`,
-/// `next_resolution_at` and whether that is already due.
-type Bookkeeping = (
-    Option<Uuid>,
-    Option<Uuid>,
-    i32,
-    Option<chrono::DateTime<chrono::Utc>>,
-    Option<chrono::DateTime<chrono::Utc>>,
-    Option<bool>,
-);
-
 #[tokio::test]
-async fn intake_stores_operation_and_schedules_resolution() {
+async fn the_queued_report_is_the_one_of_the_contract() {
     let database = TestDatabase::create().await.expect("a test database");
     let command = BrowserCaptureCommand::parse(&browser_command(SocialCaptureProvider::Threads))
         .expect("the Threads command is accepted");
 
     let capture_id = accepted(&database, &command).await;
 
-    let (operation_id, command_id, attempts, reported_at, due_at, due_now): Bookkeeping =
-        sqlx::query_as(
-            "select operation_id, command_id, resolution_attempts, operation_reported_at, \
-                next_resolution_at, next_resolution_at <= now() \
-         from threads_archive.captures where capture_id = $1",
-        )
-        .bind(capture_id)
-        .fetch_one(database.database.pool())
-        .await
-        .expect("the capture is stored with its operation bookkeeping");
-    assert_eq!(operation_id, Some(command.operation_id().0));
-    assert_eq!(command_id, Some(command.command_id()));
-    assert_eq!(attempts, 0);
-    assert_eq!(reported_at, None, "nothing was reported terminally yet");
-    assert!(due_at.is_some(), "resolution must be scheduled at intake");
-    assert_eq!(due_now, Some(true), "resolution is due immediately");
-
     let (event_id, payload): (Uuid, serde_json::Value) = sqlx::query_as(
         "select message_id, payload from threads_archive.outbox \
-         where subject = 'evt.platform.operation.reported.v1'",
+         where subject = 'evt.platform.operation.reported.v1' order by position limit 1",
     )
     .fetch_one(database.database.pool())
     .await
-    .expect("exactly one queued report is durable");
+    .expect("a queued report is durable");
 
     let mut expected = report_envelope(
         "ratatoskr-threads",
@@ -299,7 +275,7 @@ async fn intake_stores_operation_and_schedules_resolution() {
 }
 
 #[tokio::test]
-async fn a_command_whose_permalink_carries_a_percent_encoded_query_is_recorded_for_resolution() {
+async fn a_command_whose_permalink_carries_a_percent_encoded_query_is_stored() {
     let database = TestDatabase::create().await.expect("a test database");
     let command = BrowserCaptureCommand::parse(&browser_command_for(
         SocialCaptureProvider::Threads,
@@ -309,30 +285,24 @@ async fn a_command_whose_permalink_carries_a_percent_encoded_query_is_recorded_f
 
     let capture_id = accepted(&database, &command).await;
 
-    let (canonical, status): (String, String) = sqlx::query_as(
-        "select canonical_url, status from threads_archive.captures where capture_id = $1",
+    let canonical: String = sqlx::query_scalar(
+        "select canonical_url from threads_archive.captures where capture_id = $1",
     )
     .bind(capture_id)
     .fetch_one(database.database.pool())
     .await
     .expect("the capture is stored");
     assert_eq!(canonical, "https://www.threads.net/@author/post/AbCd1");
-    assert_eq!(
-        status, "accepted",
-        "the capture waits for the resolution lane"
-    );
-
     let statuses: Vec<serde_json::Value> = sqlx::query_scalar(
         "select payload->'payload'->'status' from threads_archive.outbox \
-         where subject = 'evt.platform.operation.reported.v1'",
+         where subject = 'evt.platform.operation.reported.v1' order by position",
     )
     .fetch_all(database.database.pool())
     .await
     .expect("the reports are readable");
     assert_eq!(
         statuses,
-        vec![serde_json::json!("queued")],
-        "only the queued report is emitted, no terminal failure"
+        [serde_json::json!("queued"), serde_json::json!("succeeded")]
     );
 
     database.cleanup().await.expect("cleanup");

@@ -127,12 +127,15 @@ async fn the_connection_completes_jetstream_requests_under_its_inbox_prefix() {
         .fetch_one(database.database.pool())
         .await
         .expect("counting published outbox rows");
-        if published > 0 || tokio::time::Instant::now() >= deadline {
+        if published >= 3 || tokio::time::Instant::now() >= deadline {
             break published;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert_eq!(published, 1, "the report publication was acknowledged");
+    assert_eq!(
+        published, 3,
+        "the publications of two reports and a fact were acknowledged"
+    );
 
     assert!(
         worker.readiness.is_ready(),

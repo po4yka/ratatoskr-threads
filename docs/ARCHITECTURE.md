@@ -4,7 +4,7 @@
 
 ## 1. Purpose
 
-`ratatoskr-threads` archives Threads content through supported account APIs, explicit user captures, public embed resolution, and safe Data Export imports.
+`ratatoskr-threads` archives Threads content through supported account APIs, explicit user captures, and safe Data Export imports.
 
 The service has two separate acquisition lanes:
 
@@ -42,7 +42,7 @@ flowchart LR
     Bus --> Knowledge
 ```
 
-Platform owns public authentication and operations. Threads owns provider-specific authorization, source resolution, account synchronization, and import semantics.
+Platform owns public authentication and operations. Threads owns provider-specific authorization, captured sources, account synchronization, and import semantics.
 
 ## 3. Repository structure
 
@@ -55,7 +55,6 @@ ratatoskr-threads/
 │   ├── posts/
 │   ├── relations/
 │   ├── captures/
-│   ├── public-resolution/
 │   ├── media/
 │   ├── data-export/
 │   ├── provider-client/
@@ -73,7 +72,7 @@ ratatoskr-threads/
 └── docs/
 ```
 
-Account synchronization, public capture resolution, and Data Export import remain separate adapters with separate authority and failure models.
+Account synchronization, explicit capture, and Data Export import remain separate adapters with separate authority and failure models.
 
 ## 4. Bounded context and data ownership
 
@@ -86,14 +85,10 @@ threads_archive.account_capabilities
 threads_archive.posts
 threads_archive.post_revisions
 threads_archive.post_relations
-threads_archive.media
 threads_archive.captures
-threads_archive.capture_attempts
-threads_archive.public_resolutions
 threads_archive.data_exports
 threads_archive.import_runs
 threads_archive.import_records
-threads_archive.unavailable_sources
 threads_archive.outbox
 threads_archive.inbox
 ```
@@ -130,7 +125,7 @@ A capture proves:
 
 - the user explicitly asked Ratatoskr to preserve a Threads URL;
 - the capture time, client, note, and requested local organization;
-- the provider resolution result at that moment.
+- the text that the browser of the user showed at that moment, when the capture has one.
 
 It does not prove:
 
@@ -256,11 +251,12 @@ capture source
 client/device reference
 idempotency key
 optional note
+optional text of the post, from the browser extension
 optional local collection/tag intents
 optional user-provided attachments
 ```
 
-The service accepts only recognized Threads URL families and normalizes short/canonical variants safely.
+The service accepts only recognized Threads URL families and normalizes canonical variants safely.
 
 ### 8.2. Processing flow
 
@@ -269,40 +265,25 @@ flowchart TD
     Receive[Receive capture command]
     Validate[Validate and normalize URL]
     Reserve[Reserve idempotent capture]
-    Resolve[Resolve through supported provider surface]
-    Found{Public/authorized content found?}
-    Persist[Persist post, relations, and evidence]
-    Missing[Persist unavailable state]
     Emit[Publish SocialSource event]
+    Found{Text of the post known?}
+    Knowledge[Knowledge analyses the text and ends the operation]
+    Kept[The link is kept and the operation ends here]
 
-    Receive --> Validate --> Reserve --> Resolve --> Found
-    Found -- yes --> Persist --> Emit
-    Found -- no --> Missing --> Emit
+    Receive --> Validate --> Reserve --> Emit --> Found
+    Found -- yes --> Knowledge
+    Found -- no --> Kept
 ```
-
-Long resolution executes asynchronously under a Platform operation.
 
 ### 8.3. Multiple captures
 
 Multiple users or repeated intentional captures can refer to one provider post. Provider object deduplication does not erase user-specific note, timestamp, or local organization intent.
 
-## 9. Public resolution and embeds
+## 9. Text of a captured post
 
-Supported public resolution may use official embed/oEmbed or API surfaces.
-
-A resolution result may include:
-
-- provider post ID;
-- canonical permalink;
-- public author metadata, where a surface has a field for it;
-- text, where a surface has a field for it; oEmbed has none;
-- publication timestamp;
-- reply/quote relation hints;
-- media/embed metadata;
-- provider response/blob reference;
-- resolution timestamp and resolver version.
-
-The resolver is not a general web scraper. Login barriers, private posts, or unsupported URLs become explicit unavailable states.
+The browser extension sends the text that the user sees, with the click that saves the post. A capture without a
+text is a saved link. The service asks neither the official API nor an embed surface about a captured post, and it
+is not a web scraper.
 
 ## 10. Unavailable, private, and access-lost content
 
@@ -466,8 +447,6 @@ threads.post.publish_requested.v1
 threads.account.connected.v1
 threads.account.reauth_required.v1
 threads.post.observed.v1
-threads.capture.resolved.v1
-threads.capture.unavailable.v1
 threads.data_export.ingested.v1
 threads.data_export.partial.v1
 threads.post.published.v1
@@ -553,7 +532,6 @@ threads_capture_requests_total
 threads_capture_results_total
 threads_account_sync_duration_seconds
 threads_post_observations_total
-threads_relation_resolution_failures_total
 threads_reauth_required_total
 threads_export_import_duration_seconds
 threads_export_unknown_records_total
@@ -580,7 +558,7 @@ Raw URLs, handles, text, and post IDs are excluded from unbounded metric labels.
 ### Integration
 
 - OAuth and encrypted credential lifecycle;
-- fake official provider/embed surfaces;
+- fake official provider surfaces;
 - SQL schema initialization and transactions;
 - BlobStore raw export/media flow;
 - outbox/inbox replay;
@@ -599,8 +577,8 @@ Raw URLs, handles, text, and post IDs are excluded from unbounded metric labels.
 ### Planned workspace end-to-end
 
 - explicit mobile/browser/Telegram capture;
-- post/relation resolution and SocialSource indexing;
-- unavailable capture projection;
+- SocialSource indexing of a captured text;
+- a saved link without a text;
 - authorized own-post sync;
 - Data Export import and completeness report;
 - Knowledge search and Platform progress.
@@ -611,10 +589,9 @@ Runtime roles may include:
 
 ```text
 OAuth/internal handlers
-explicit capture resolver
+explicit capture consumer
 account sync consumer (not offered)
 Data Export import worker
-revalidation worker
 optional publishing consumer
 ```
 
@@ -625,7 +602,7 @@ Dependencies:
 - PostgreSQL `threads_archive` role;
 - NATS JetStream;
 - secret encryption backend;
-- official Threads API/embed access;
+- official Threads API access;
 - BlobStore.
 
 No Chromium, provider browser profile, Git CLI, or direct Knowledge database access is required.
@@ -636,8 +613,8 @@ Legacy Threads captures are imported with explicit non-authoritative provenance.
 
 1. Preserve original URL, time, note, files, and raw metadata.
 2. Normalize recognized URL forms.
-3. Resolve through supported current provider surfaces.
-4. Keep unresolved captures as valid archive records.
+3. Take a text only from the retained legacy record.
+4. Keep captures without a text as valid archive records.
 5. Deduplicate provider posts while retaining capture intents.
 6. Build relation graphs and SocialSource projections.
 7. Reindex through Knowledge.
@@ -651,7 +628,7 @@ Legacy Threads captures are imported with explicit non-authoritative provenance.
 4. Provider credentials remain inside this service.
 5. No provider password, cookie, hidden API, or stealth browser synchronization is used.
 6. Post relations are explicit graph edges.
-7. Public resolution uses supported provider surfaces.
+7. A capture causes no request to the provider.
 8. Private/unavailable content is recorded truthfully and never bypassed.
 9. User-provided media is distinct from provider-derived media.
 10. Raw Data Export archives are preserved before parsing.
@@ -666,31 +643,28 @@ Legacy Threads captures are imported with explicit non-authoritative provenance.
 Initial milestones:
 
 1. URL, post, relation, capture, and provenance foundations.
-2. Public resolver and unavailable-state handling.
+2. The text of a captured post from the browser extension.
 3. SocialSource events and Knowledge integration.
 4. Account OAuth with capability recording.
 5. Own-post/reply observations where supported.
 6. Raw-first Data Export intake and versioned parser.
 7. Completeness reports and unknown-record preservation.
 8. Optional publishing behind separate write consent.
-9. Revalidation, rate-limit budgets, and runbooks.
+9. Rate-limit budgets and runbooks.
 10. Legacy capture migration.
 
 Changes to acquisition authority, provider-session policy, post-relation semantics, or private-content handling require ADRs and coordinated workspace changesets.
 
 ## 27. Item 9 lifecycle architecture
 
-Media admission is a pure fail-closed decision before network I/O. Verified HTTPS/MIME/length/hash
-bytes are promoted atomically; expiry removes a blob only after every `raw_objects`, `media`, and
-`export_runs` reference is absent. SQL commits pending deletion work before filesystem I/O.
+A blob is removed only after every `raw_objects` and `export_runs` reference is absent. SQL commits pending deletion work before filesystem I/O.
 
 Privacy deletion uses a closed inventory of every owned table and BlobStore class. Preview is
 read-only; apply locks and recomputes, removes content/credentials, retains only content-free audit,
 and publishes one local-library removal fact per final source. Knowledge consumes that fact through
 the existing at-least-once boundary; no synchronous cross-schema write was added.
 
-Re-resolution separates selection, transactional claim/reservation, HTTP, and finalize phases so
-no database connection spans provider I/O. Parser reprocessing similarly separates immutable
+Parser reprocessing separates immutable
 receipt verification, pure planning, read-only dry-run, and checkpointed apply. Rollout enables
 workers/apply after schema initialization; rollback disables workers/apply while preserving audit,
 pending blob tasks, raw exports, and outbox facts. No later database version or migration path is

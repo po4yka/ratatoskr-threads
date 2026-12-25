@@ -9,7 +9,7 @@
 use ratatoskr_threads_archive::data_export_reprocessing::{
     SUPPORTED_REPROCESSING_EXPORT, SUPPORTED_REPROCESSING_PARSER,
 };
-use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url, nats_url, raw_object_root};
+use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url, nats_url};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 use uuid::Uuid;
@@ -30,11 +30,7 @@ fn run(arguments: &[String], database_url: Option<&str>) -> Output {
     if let Some(database_url) = database_url {
         command
             .env("RATATOSKR__STORAGE__DATABASE_URL", database_url)
-            .env("RATATOSKR__BUS__URL", nats_url())
-            .env(
-                "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT",
-                raw_object_root(),
-            );
+            .env("RATATOSKR__BUS__URL", nats_url());
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().expect("service process runs");
@@ -133,10 +129,6 @@ async fn process_contract_separates_json_stdout_diagnostics_and_exit_codes() {
         .env_clear()
         .env("RATATOSKR__STORAGE__DATABASE_URL", &database_url)
         .env("RATATOSKR__BUS__URL", nats_url())
-        .env(
-            "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT",
-            raw_object_root(),
-        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

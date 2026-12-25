@@ -21,15 +21,13 @@ use std::time::Duration;
 use ratatoskr_service_runtime::{BoxError, Component, Readiness, Supervisor, connect_when_up};
 use secrecy::ExposeSecret as _;
 
-use ratatoskr_threads_archive::capture_resolution::{CaptureResolver, ResolverPolicy};
 use ratatoskr_threads_archive::data_export_reprocessing::{
     ReprocessClassification, ReprocessInput, ReprocessReport, ReprocessingStore,
     SUPPORTED_REPROCESSING_PARSER,
 };
 use ratatoskr_threads_archive::nats;
-use ratatoskr_threads_archive::public_resolution::{ApprovedOembedClient, RawObjectStore};
 use ratatoskr_threads_archive::telemetry::SERVICE_NAME;
-use ratatoskr_threads_archive::{BusConfig, Config, Database, PublicResolutionConfig};
+use ratatoskr_threads_archive::{BusConfig, Config, Database};
 use ratatoskr_threads_archive_service::RuntimeState;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -389,8 +387,6 @@ async fn tokio_main() -> Result<(), ExitCode> {
         ExitCode::FAILURE
     })?;
 
-    let resolver = capture_resolver(&config.public_resolution, database.clone()).await?;
-
     let readiness = Readiness::new();
     let bus = readiness.component("bus");
     let runtime = Arc::new(RuntimeState::new(readiness.clone()));
@@ -402,10 +398,6 @@ async fn tokio_main() -> Result<(), ExitCode> {
     let prober = spawn_database_prober(database.clone(), Arc::clone(&runtime));
     let stop = CancellationToken::new();
     let mut tasks = Supervisor::new(readiness, stop.clone());
-    tasks.spawn("resolver", move |attempt| {
-        let resolver = Arc::clone(&resolver);
-        async move { resolver.run(attempt).await }
-    });
     nats::spawn_outbox_upkeep(&mut tasks, &database, config.tombstone.resend_policy());
     runtime.mark_startup_complete();
     tracing::info!(
@@ -478,40 +470,6 @@ async fn run_bus_tasks(
     }
     stop.cancelled().await;
     Ok(())
-}
-
-/// Builds the capture resolver that completes accepted captures.
-///
-/// The configuration guarantees the raw evidence root whenever the bus is configured, so a missing
-/// one here is a refusal to start rather than a silent no-op.
-async fn capture_resolver(
-    config: &PublicResolutionConfig,
-    database: Database,
-) -> Result<Arc<CaptureResolver>, ExitCode> {
-    let Some(root) = config.raw_object_root.clone() else {
-        eprintln!(
-            "{SERVICE_NAME}: refusing to start without RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT"
-        );
-        return Err(ExitCode::FAILURE);
-    };
-    tokio::fs::create_dir_all(&root).await.map_err(|error| {
-        tracing::error!(%error, "the raw evidence directory could not be created");
-        ExitCode::FAILURE
-    })?;
-    let client = ApprovedOembedClient::new(&config.oembed_endpoint).map_err(|error| {
-        tracing::error!(%error, "the public oEmbed client could not be built");
-        ExitCode::FAILURE
-    })?;
-    Ok(Arc::new(CaptureResolver::new(
-        database,
-        client,
-        RawObjectStore::new(root),
-        ResolverPolicy {
-            max_attempts: config.max_attempts,
-            batch_size: config.batch_size,
-            poll_interval: Duration::from_millis(config.poll_interval_ms),
-        },
-    )))
 }
 
 async fn bind(

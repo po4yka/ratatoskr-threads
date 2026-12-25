@@ -14,7 +14,7 @@ use ratatoskr_threads_archive::data_export::{
     DataExportStore, ExportError, ExportLimits, ReceiptOutcome, completeness_report,
     extract_archive, inspect_archive, parse_export,
 };
-use ratatoskr_threads_archive::public_resolution::RawObjectStore;
+use ratatoskr_threads_archive::raw_objects::RawObjectStore;
 use ratatoskr_threads_archive::test_support::TestDatabase;
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
@@ -414,9 +414,8 @@ async fn persisted_completeness_compares_export_with_owner_captures_without_dele
     let owner = Uuid::now_v7();
     let matched_post = insert_capture_post(&database, "post_a").await;
     let capture_only_post = insert_capture_post(&database, "captured_only").await;
-    insert_capture(&database, owner, Some(matched_post), "matched").await;
-    insert_capture(&database, owner, Some(capture_only_post), "capture-only").await;
-    insert_capture(&database, owner, None, "unresolved").await;
+    insert_capture(&database, owner, matched_post, "matched").await;
+    insert_capture(&database, owner, capture_only_post, "capture-only").await;
     let archive = zip_with_entries(&[(
         "threads_export.json",
         br#"{
@@ -444,15 +443,14 @@ async fn persisted_completeness_compares_export_with_owner_captures_without_dele
     assert_eq!(outcome.completeness_report.matched_captures, 1);
     assert_eq!(outcome.completeness_report.export_only, 1);
     assert_eq!(outcome.completeness_report.capture_only, 1);
-    assert_eq!(outcome.completeness_report.non_comparable_captures, 1);
-    let capture_statuses: Vec<String> = sqlx::query_scalar(
-        "select status from threads_archive.captures where user_ref = $1 order by idempotency_key",
-    )
-    .bind(owner)
-    .fetch_all(database.database.pool())
-    .await
-    .expect("captures remain readable after partial export");
-    assert_eq!(capture_statuses, ["accepted", "accepted", "accepted"]);
+    assert_eq!(outcome.completeness_report.non_comparable_captures, 0);
+    let captures: i64 =
+        sqlx::query_scalar("select count(*) from threads_archive.captures where user_ref = $1")
+            .bind(owner)
+            .fetch_one(database.database.pool())
+            .await
+            .expect("captures remain readable after partial export");
+    assert_eq!(captures, 2);
 
     database.cleanup().await.expect("disposable database drops");
     tokio::fs::remove_dir_all(root)
@@ -465,7 +463,7 @@ async fn insert_capture_post(database: &TestDatabase, provider_post_id: &str) ->
     sqlx::query(
         "insert into threads_archive.posts \
          (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
-         values ($1, $2, $3, 'post', 'public_resolution', 'explicit_user_capture', 'active')",
+         values ($1, $2, $3, 'post', 'share_extension', 'explicit_user_capture', 'active')",
     )
     .bind(post_id)
     .bind(provider_post_id)
@@ -479,15 +477,15 @@ async fn insert_capture_post(database: &TestDatabase, provider_post_id: &str) ->
 async fn insert_capture(
     database: &TestDatabase,
     owner: Uuid,
-    post_id: Option<Uuid>,
+    post_id: Uuid,
     idempotency_key: &str,
 ) {
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, acquisition_method, \
-          saved_authority, client_source, status, captured_at) \
+          saved_authority, client_source, captured_at) \
          values ($1, $2, $3, $4, $5, $5, 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', 'accepted', now())",
+          'ios_share_extension', now())",
     )
     .bind(Uuid::now_v7())
     .bind(owner)

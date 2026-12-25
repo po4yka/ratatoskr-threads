@@ -1,8 +1,8 @@
 # Ratatoskr Threads
 
-`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. The product offers one thing today: capture of a public post by its link, resolved through public oEmbed. A capture keeps the link, the author in it, the time and the availability of the post, and no text, because oEmbed supplies none that may be analysed. The import of a Threads Data Export is library code: a user cannot start it, and its entry point waits for a decision of the owner. The code also holds a connection to an official account and a sync of its own posts and replies. The product does not offer them, and nothing in the service starts them.
+`ratatoskr-threads` is the Threads account and capture bounded context for Ratatoskr. The product offers one thing today: capture of a post by its link. A capture keeps the link, the author in it and the time. A capture with the browser extension also keeps the text that the browser showed, which Knowledge analyses. A capture causes no request to Threads or Meta. The import of a Threads Data Export is library code: a user cannot start it, and its entry point waits for a decision of the owner. The code also holds a connection to an official account and a sync of its own posts and replies. The product does not offer them, and nothing in the service starts them.
 
-> **Status:** implementation plan items 1 through 9 are complete. Item 9 adds explicit media byte-retention decisions, complete owner-deletion enumeration and downstream removal facts, finite public re-resolution guards, and parser-version reprocessing with read-only dry-run fidelity. Not every capability runs in the service yet; see Project status.
+> **Status:** implementation plan items 1 through 9 are complete. Item 9 adds complete owner-deletion enumeration and downstream removal facts, and parser-version reprocessing with read-only dry-run fidelity. Not every capability runs in the service yet; see Project status.
 
 > [!IMPORTANT]
 > **Ratatoskr is in development.** No database holds data that has to survive a schema change.
@@ -39,21 +39,27 @@ Threads
   -> Ratatoskr mobile Share Extension
   -> canonical permalink
   -> ratatoskr-threads
-  -> official public representation / oEmbed
-  -> normalized SocialSource
+  -> saved link
 ```
 
-Desktop capture follows the same semantics through `ratatoskr-browser-extension`.
+Capture with `ratatoskr-browser-extension` also brings the text of the post, on a click of the user:
+
+```text
+Threads page
+  -> click in the browser extension
+  -> canonical permalink and text
+  -> ratatoskr-threads
+  -> normalized SocialSource
+  -> analysis by Knowledge
+```
 
 ## Core responsibilities
 
 - explicit public-post captures;
-- canonical URL and short-link resolution;
-- public oEmbed normalization;
+- canonical permalinks;
+- the text that the browser extension sends with a capture;
 - user notes and capture provenance;
 - versioned Threads Data Export imports, as library code without an entry point;
-- media and attachment references;
-- upstream availability observations;
 - normalized social-source events;
 - preservation of raw provider records;
 - read routes for the captured and imported posts and the data exports of a user ([`docs/specs/read-routes.md`](docs/specs/read-routes.md));
@@ -98,42 +104,33 @@ raw_objects
 posts
 post_revisions
 post_relations
-media
 captures
-capture_resolutions
 social_sources
 social_source_revisions
 social_analysis_links
 export_runs
 export_records
 library_posts
-tombstones
 outbox
 inbox
 deletion_operations
 deletion_effects
 local_source_removals
 blob_deletion_tasks
-reresolution_runs
-reresolution_items
 export_reprocessing_runs
 export_reprocessing_items
 ```
 
-Public-resolution rows retain immutable raw
-oEmbed bytes before parser-versioned post revisions and first-class directed relation rows. The
-schema vocabulary is already enforced: acquisition methods (`official_api | share_extension | browser_extension |
+The schema vocabulary is already enforced: acquisition methods (`official_api | share_extension | browser_extension |
 sent_link | telegram_capture | public_resolution | data_export | legacy_import`) and saved authorities
 (`explicit_user_capture | export_observation | authoritative_platform_state | legacy_observation`)
 are closed CHECK constraints aligned with the published social-contract grammar, so a capture
-cannot be stored as native Saved-list state. Large export archives, media, raw API/oEmbed
+cannot be stored as native Saved-list state. Large export archives, raw API
 responses, and unknown provider records are stored in the content-addressed BlobStore.
 
 ## Lifecycle operations
 
-Provider-media bytes remain metadata-only unless acquisition, rights, MIME/kind, URL lifetime,
-object size, owner storage, and explicit-action guards all admit an immutable fetch lease. Expiry
-or owner deletion schedules digest-verified BlobStore cleanup only after a database-wide reference
+Owner deletion schedules digest-verified BlobStore cleanup only after a database-wide reference
 check; failure stays durable and retryable.
 
 Capture and connection deletion are owner-bound, replay-safe operations. Preview and apply share a
@@ -153,34 +150,20 @@ fixture is exercised outside CI.
 Clients submit a capture through Platform with an idempotency key. Threads then:
 
 1. validates and canonicalizes the URL;
-2. resolves supported short-link forms;
-3. deduplicates the explicit capture;
-4. retrieves the supported public representation;
-5. stores raw evidence and normalized metadata;
-6. records warnings or unavailable state without losing the user's note;
-7. transactionally appends a contract-conformant `social.source.captured.v1` or `social.source.updated.v1` fact;
-8. lets Knowledge perform optional analysis asynchronously.
+2. deduplicates the explicit capture;
+3. stores the link and, from the browser extension, the text of the post;
+4. transactionally appends a contract-conformant `social.source.captured.v1` or `social.source.updated.v1` fact;
+5. lets Knowledge analyse the text and end the operation, or ends the operation itself when no text is known.
 
 A replay of the same capture converges on the same local source record while preserving new notes or collection links according to their owning context.
 
 ### Browser captures routed by Platform
 
-A browser-extension capture arrives as a `social.capture.requested.v1` command on `cmd.threads.capture.requested.v1`. The report shapes, the retry schedule and the exactly-once terminal report are defined once for X, Instagram and Threads in the workspace changeset XR-021 (`CONTRACTS.md` section S10, CD1, CD2, CD5, CD7); this is the Threads side of it.
-
-1. Intake commits the inbox marker, the capture (with the Platform operation id, the command id, zero resolution attempts and `next_resolution_at = now()`) and a `capture_queued` operation report in one transaction, then acknowledges the command.
-2. The capture resolver, its own task beside the bus tasks, claims due captures with `FOR UPDATE SKIP LOCKED` under a 120 second lease and resolves each through the credential-free oEmbed client.
-3. A deleted post (HTTP 404 or 410) writes a tombstone, marks the capture `unavailable` and reports `failed` with `social.source.deleted`, not retryable. A forbidden post (403) or an unusable response reports `failed` with `social.source.unavailable`, not retryable.
-4. A transient failure (429, any 5xx, a network error, an oversized response) is stored as a `resolver_failed` resolution row and retried after 30 seconds, 2 minutes, 8 minutes and 30 minutes. The fifth failure reports `failed` with `social.source.unavailable`, retryable, and leaves the capture `accepted`: missing output is never deletion evidence.
-5. A resolved post appends `social.source.captured.v1` (or `updated` when its digest changed) and reports `succeeded` with one `social.post` result naming the stored `social_source:<id>`.
-6. The report and the `operation_reported_at` guard that makes it exactly-once commit in one transaction, so a crash between recording an observation and reporting it only reports on the next pass; a capture that is already terminal is never fetched again.
-7. A Threads command that names its operation and owner but that this service cannot map (a permalink outside the Threads host policy, widened acquisition or saved authority, an unusable capture time or digest) is answered, not dropped: the inbox marker (`rejected`) and one terminal `failed` `social.source.unavailable` report, not retryable, commit in one transaction with the operation as the aggregate, then the command is terminated and no capture exists. Input nobody is waiting on (undecodable, another provider, no tenant) is terminated at the broker. A failed inbox write is a negative acknowledgement with a 2 second delay and the consumer keeps running.
-8. A resolved capture whose source has since vanished (an owner deletion) is reported `failed` `social.source.unavailable`, not retryable, instead of stopping the resolver.
+A capture arrives as a `social.capture.requested.v1` command on `cmd.threads.capture.requested.v1`. One transaction stores the inbox marker, the capture, the fact and the operation reports, and every operation gets an end: from Knowledge when a text is known, and from this service when none is. [`docs/specs/explicit-capture-intake.md`](docs/specs/explicit-capture-intake.md) has the rules.
 
 The outbox relay of `ratatoskr-service-runtime` publishes `platform.operation.reported.v1`, `social.source.captured.v1`, `social.source.updated.v1` and `social.source.removed.v1` to `evt.` plus the event type. `outbox.subject` carries a CHECK listing exactly those four, a failed publication records `attempt_count`, `last_error` and a backoff `next_attempt_at` so one failing row never starves the rows behind it, and an acknowledgement timeout is indistinguishable from a permission denial: check the NATS server log for a `Publish Violation`.
 
-A supervised task that stops (the relay, a consumer, the resolver or the outbox upkeep) makes `/health/ready` 503 with the check of its name and starts again in the same process. Without the broker the process still starts, serves the read routes and connects when the broker is up. See [`docs/specs/service-runtime.md`](docs/specs/service-runtime.md).
-
-Configuration, all under `RATATOSKR__PUBLIC_RESOLUTION__`: `RAW_OBJECT_ROOT` (required, absolute directory), `OEMBED_ENDPOINT` (default `https://graph.threads.com/oembed`, https only), `MAX_ATTEMPTS` (5), `BATCH_SIZE` (8) and `POLL_INTERVAL_MS` (2000). The oEmbed client carries no credential. If Meta requires an app token for the Threads oEmbed endpoint, the resolver reports every capture as unavailable until the token support that this change leaves out is added.
+A supervised task that stops (the relay, a consumer or the outbox upkeep) makes `/health/ready` 503 with the check of its name and starts again in the same process. Without the broker the process still starts, serves the read routes and connects when the broker is up. See [`docs/specs/service-runtime.md`](docs/specs/service-runtime.md).
 
 ## Normalized post representation
 
@@ -192,7 +175,6 @@ The common social projection may include:
 - post text;
 - publication and edit timestamps;
 - reply, quote, and repost relationships where exposed;
-- media metadata and blob references where permitted;
 - capture time and client source;
 - user note and local linkage metadata;
 - raw provider record reference;
@@ -204,14 +186,13 @@ Unknown fields remain available in raw records so parser upgrades do not require
 
 Ratatoskr does not bypass account privacy, login requirements, regional restrictions, removal, or other provider controls.
 
-When a post cannot be resolved, the service may retain:
+When a post cannot be read, the service may retain:
 
 - canonical URL;
 - capture timestamp and source client;
 - user note and local collection references;
-- selected text explicitly supplied by the user;
-- an optional user-uploaded screenshot or file with separate provenance;
-- the observed unavailability reason and time.
+- text that the browser extension sent on a click of the user;
+- an optional user-uploaded screenshot or file with separate provenance.
 
 A user upload is never relabeled as an official provider response.
 
@@ -297,10 +278,7 @@ consumer writes its inbox marker, capture record, and a queued
 command ID has no additional effect.
 
 For a command that it accepts, the consumer does not manufacture terminal unavailable, deleted, or
-linked-article partial outcomes. A command that it cannot map gets the terminal report of step 7
-above. The other outcomes require a supported public-resolution or
-Extractor observation and remain the responsibility of those authoritative
-pipelines.
+linked-article partial outcomes. A command that it cannot map gets one terminal report.
 
 ### Knowledge's acknowledgement of a removal
 
@@ -312,7 +290,7 @@ The service owns the Edge-provisioned durable `ratatoskr_threads_deletion_acks` 
 
 ### Deployment
 
-The host runs one PostgreSQL database, `ratatoskr`, and every service connects to it as its own role. Provision this service in this order: Platform's `01-database-and-roles.sql`, the first Edge start, Platform's `02-grants.sql`, then `deploy/postgres/role.sql` of this repository as a PostgreSQL administrator (it creates `ratatoskr_threads` without a password, with `connect` and `create` on `ratatoskr`; set the password with `\password ratatoskr_threads`). The service creates its `threads_archive` schema from `schema.sql` at start. Raw evidence is durable state, so its directory lives on the NVMe volume rather than the boot device: create it with `install -d -o ratatoskr-threads -m 0750 /mnt/nvme/ratatoskr/blobs/ratatoskr-threads` before the first start. Then place the nkey seed at `/etc/ratatoskr/threads.nkey`, `/etc/ratatoskr/threads.conf` from `deploy/systemd/threads.conf.example`, the unit `deploy/systemd/ratatoskr-threads.service`, and the public key of the Threads stanza (`deploy/nats/identity.conf` is this service's copy of it) in the NATS `authorization.users` list. The stanza lets the identity subscribe only to `_INBOX_threads.>`, so `nats::connect` sets the inbox prefix `_INBOX_threads`; a build without the prefix cannot complete a JetStream request under that ACL, so reload NATS and deploy the services of one snapshot together. The development `compose.yaml` keeps its own database, `threads`, as a laptop convenience.
+The host runs one PostgreSQL database, `ratatoskr`, and every service connects to it as its own role. Provision this service in this order: Platform's `01-database-and-roles.sql`, the first Edge start, Platform's `02-grants.sql`, then `deploy/postgres/role.sql` of this repository as a PostgreSQL administrator (it creates `ratatoskr_threads` without a password, with `connect` and `create` on `ratatoskr`; set the password with `\password ratatoskr_threads`). The service creates its `threads_archive` schema from `schema.sql` at start. Then place the nkey seed at `/etc/ratatoskr/threads.nkey`, `/etc/ratatoskr/threads.conf` from `deploy/systemd/threads.conf.example`, the unit `deploy/systemd/ratatoskr-threads.service`, and the public key of the Threads stanza (`deploy/nats/identity.conf` is this service's copy of it) in the NATS `authorization.users` list. The stanza lets the identity subscribe only to `_INBOX_threads.>`, so `nats::connect` sets the inbox prefix `_INBOX_threads`; a build without the prefix cannot complete a JetStream request under that ACL, so reload NATS and deploy the services of one snapshot together. The development `compose.yaml` keeps its own database, `threads`, as a laptop convenience.
 
 ## Security invariants
 
@@ -336,15 +314,12 @@ threads_build_info
 threads_deletion_operations_total
 threads_export_reprocessing_duration_seconds
 threads_export_reprocessing_total
-threads_media_admission_total
 threads_oldest_unacknowledged_tombstone_age_seconds
-threads_reresolution_attempts_total
-threads_reresolution_duration_seconds
 threads_tombstone_refused_total
 threads_unacknowledged_tombstones
 ```
 
-Every operation records acquisition method, authority, resolver/parser version, warnings, and correlation identifiers.
+Every operation records acquisition method, authority, parser version, warnings, and correlation identifiers.
 
 ## Non-goals
 
@@ -360,7 +335,7 @@ Every operation records acquisition method, authority, resolver/parser version, 
 
 1. Define account, post, capture, export, and provenance schemas. ✓
 2. Implement URL recognition and canonicalization. ✓
-3. Add explicit capture and public oEmbed resolution. ✓
+3. Add explicit capture, and the text of a post from the browser extension. ✓
 4. Publish normalized social-source events. ✓
 5. Integrate mobile Share Extensions and browser extension.
 6. Add encrypted official OAuth and capability discovery. ✓ (library, not offered)
@@ -370,20 +345,20 @@ Every operation records acquisition method, authority, resolver/parser version, 
 
 ## Workspace integration
 
-`ratatoskr-workspace` pins this service (`workspace.toml` entry `threads` in the `social` profile, with the commit in `workspace.lock`) and its harness checks it against the rest of the fleet: the operator listener `9084` in the port allocation table, the Threads stanza and the Edge-provisioned durables `threads_browser_capture` and `ratatoskr_threads_deletion_acks` in the bus ACL and durable checks. No composed Compose profile starts this service, and no cross-service run covering it has been recorded: the social-capture flow of the native smoke of changeset XR-021 is not reported as run, so the hops from the browser extension through Platform to this service, and from its facts to Knowledge, rest on this repository's own broker and database tests. Those include the authorized-broker test `crates/threads-archive/tests/nats_inbox_prefix.rs`, which runs the shipped `deploy/nats/identity.conf` stanza on a private broker. The official OAuth, own-account synchronization, Data Export import and publishing capabilities are covered only by recorded provider fixtures, mock servers and synthetic archives, and the public oEmbed success path is live-only because the endpoint is allow-listed to Meta hosts.
+`ratatoskr-workspace` pins this service (`workspace.toml` entry `threads` in the `social` profile, with the commit in `workspace.lock`) and its harness checks it against the rest of the fleet: the operator listener `9084` in the port allocation table, the Threads stanza and the Edge-provisioned durables `threads_browser_capture` and `ratatoskr_threads_deletion_acks` in the bus ACL and durable checks. No composed Compose profile starts this service, and no cross-service run covering it has been recorded: the social-capture flow of the native smoke of changeset XR-021 is not reported as run, so the hops from the browser extension through Platform to this service, and from its facts to Knowledge, rest on this repository's own broker and database tests. Those include the authorized-broker test `crates/threads-archive/tests/nats_inbox_prefix.rs`, which runs the shipped `deploy/nats/identity.conf` stanza on a private broker. The official OAuth, own-account synchronization, Data Export import and publishing capabilities are covered only by recorded provider fixtures, mock servers and synthetic archives.
 
 ## Project status
 
 Implementation plan items 1 through 9 exist: the service owns schema/provenance, explicit capture
-and public resolution, social-source publication, encrypted official OAuth capability discovery,
-checkpointed official own-post/reply observations, safe raw-first Data Export reconciliation, media
-retention, privacy deletion, budgeted re-resolution and parser reprocessing.
+with the text of the browser extension, social-source publication, encrypted official OAuth capability discovery,
+checkpointed official own-post/reply observations, safe raw-first Data Export reconciliation,
+privacy deletion and parser reprocessing.
 
-The service binary runs the browser-capture consumer, the outbox relay, the deletion-acknowledgement
-consumer and the capture resolver, and serves the read routes on the product listener. The operator
+The service binary runs the capture consumer, the outbox relay and the deletion-acknowledgement
+consumer, and serves the read routes on the product listener. The operator
 command `reprocess-export` runs parser
-reprocessing. OAuth, own-account synchronization, Data Export receipt and import, media retention,
-privacy deletion, re-resolution and Knowledge completion linkage are tested library capabilities
+reprocessing. OAuth, own-account synchronization, Data Export receipt and import,
+privacy deletion and Knowledge completion linkage are tested library capabilities
 that nothing in the service starts yet. The entry point of the Data Export import waits for a
 decision of the owner, so `/v1/threads/data-exports` answers an empty list until then. The product does
 not offer OAuth and own-account synchronization. Provider writes (item 10) remain planned.

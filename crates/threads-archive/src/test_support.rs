@@ -4,8 +4,6 @@
 //! worth testing here — constraint refusal, idempotent re-application,
 //! catalog shape — need a database whose contents no other test has touched.
 
-pub mod fake_oembed;
-
 use sqlx::Executor as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
@@ -59,15 +57,6 @@ pub fn nats_url() -> String {
         Ok(value) => value,
         Err(_) => "nats://127.0.0.1:5422".to_owned(),
     }
-}
-
-/// A directory for the raw evidence of a service process started by a test.
-///
-/// The service creates it on start; `RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT` is required
-/// whenever the bus is configured, which every such test does.
-#[must_use]
-pub fn raw_object_root() -> std::path::PathBuf {
-    std::env::temp_dir().join("ratatoskr-threads-test-raw")
 }
 
 /// An isolated disposable archive database.

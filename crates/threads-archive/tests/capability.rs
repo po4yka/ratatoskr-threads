@@ -114,12 +114,19 @@ fn each_mode_resolves_to_its_documented_capability() {
 
 #[test]
 fn only_implemented_lanes_claim_support() {
+    assert_eq!(
+        AcquisitionMode::PublicResolution.capability().status,
+        SupportStatus::NotSupported,
+        "nobody asks the provider about a captured post"
+    );
     for mode in AcquisitionMode::ALL {
         let status = mode.capability().status;
+        if mode == AcquisitionMode::PublicResolution {
+            continue;
+        }
         if matches!(
             mode,
             AcquisitionMode::ExplicitCapture
-                | AcquisitionMode::PublicResolution
                 | AcquisitionMode::OwnAccountSync
                 | AcquisitionMode::DataExport
         ) {
@@ -141,8 +148,8 @@ fn only_implemented_lanes_claim_support() {
         .filter(|mode| mode.capability().status == SupportStatus::Supported)
         .count();
     assert_eq!(
-        supported, 4,
-        "exactly explicit capture, public resolution, own-account sync, and Data Export may claim support today"
+        supported, 3,
+        "exactly explicit capture, own-account sync, and Data Export may claim support today"
     );
 }
 
@@ -248,7 +255,7 @@ fn upstream_availability_wire_values_match_the_documented_schema_vocabulary() {
             "unknown",
         ],
         "the availability vocabulary mirrors the posts.upstream_status and \
-         tombstones.availability CHECK values value for value"
+         posts.upstream_status CHECK values value for value"
     );
 }
 

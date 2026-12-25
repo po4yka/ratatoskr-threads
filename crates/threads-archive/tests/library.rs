@@ -12,25 +12,24 @@ use ratatoskr_threads_archive::library::{EXPORTS_PAGE_QUERY, POSTS_PAGE_QUERY};
 use ratatoskr_threads_archive::test_support::TestDatabase;
 
 const FILL: &str = "
+    insert into threads_archive.posts
+        (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority,
+         upstream_status)
+    select md5('post' || n)::uuid, 'Plan' || n, 'https://www.threads.net/@author/post/Plan' || n,
+           'post', 'browser_extension', 'explicit_user_capture', 'unknown'
+    from generate_series(1, 4000) n;
     insert into threads_archive.captures
-        (capture_id, user_ref, canonical_url, original_url, idempotency_key, acquisition_method,
-         saved_authority, client_source, status, captured_at)
-    select md5('capture' || n)::uuid, md5('owner' || n % 4)::uuid,
+        (capture_id, post_id, user_ref, canonical_url, original_url, idempotency_key, acquisition_method,
+         saved_authority, client_source, post_text, captured_at)
+    select md5('capture' || n)::uuid, md5('post' || n)::uuid, md5('owner' || n % 4)::uuid,
            'https://www.threads.net/@author/post/Plan' || n, 'https://www.threads.net/', n::text,
-           'browser_extension', 'explicit_user_capture', 'browser_extension', 'accepted',
+           'browser_extension', 'explicit_user_capture', 'browser_extension', 'Words',
            timestamptz '2026-01-01Z' + n * interval '1 minute'
     from generate_series(1, 4000) n;
     insert into threads_archive.library_posts
         (source_id, user_ref, provider_post_id, permalink, collected_at)
     select md5('source' || capture_id::text)::uuid, user_ref,
            split_part(canonical_url, '/', 6), canonical_url, captured_at
-    from threads_archive.captures;
-    insert into threads_archive.capture_resolutions
-        (resolution_id, capture_id, resolver_version, outcome, observed_at)
-    select md5('resolution' || capture_id::text)::uuid, capture_id, 'test', 'resolved', captured_at
-    from threads_archive.captures;
-    insert into threads_archive.tombstones (tombstone_id, capture_id, availability, observed_at)
-    select md5('tombstone' || capture_id::text)::uuid, capture_id, 'deleted', captured_at
     from threads_archive.captures;
     insert into threads_archive.export_runs
         (run_id, user_ref, archive_hash, archive_blob_ref, archive_byte_size, parser_version,
@@ -88,8 +87,7 @@ async fn a_page_walks_the_index_of_its_key_without_a_sort() {
         for (text, index) in [
             (&posts, "library_posts_owner_idx"),
             (&posts, "captures_owner_post_idx"),
-            (&posts, "capture_resolutions_capture_idx"),
-            (&posts, "tombstones_capture_idx"),
+            (&posts, "captures_owner_text_idx"),
             (&exports, "export_runs_owner_idx"),
         ] {
             assert!(text.contains(index), "{index} is not used:\n{text}");

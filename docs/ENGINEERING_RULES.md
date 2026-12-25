@@ -36,9 +36,10 @@ Current behaviour: [`official-oauth`](specs/official-oauth.md) and
 - An optional note and local collection references stay Platform or client data.
 - Validate and canonicalize the URL without running page scripts, and keep the original URL.
 - Deduplicate a repeated delivery idempotently.
-- Resolve only through supported public or provider mechanisms.
-- Return a truthful partial or unavailable result when resolution fails. Keep the capture record
-  when the provider content becomes unavailable later, subject to the retention policy.
+- Ask the provider nothing for a capture. The text comes from the browser extension or not at all.
+- Accept a text only from the extension, keep it with the capture of its owner, and never show it to another
+  owner or write it to a log, a metric or an error.
+- Keep the capture record when the provider content becomes unavailable later, subject to the retention policy.
 - Keep the provider's publication time apart from `captured_at`, which is the local capture time.
 - `telegram_capture` is a local acquisition method that the shared contract does not have. Do not
   relabel it in a published fact.
@@ -46,31 +47,19 @@ Current behaviour: [`official-oauth`](specs/official-oauth.md) and
 Current behaviour: [`explicit-capture-intake`](specs/explicit-capture-intake.md)
 and [`permalink-canonicalization`](specs/permalink-canonicalization.md).
 
-## Public resolution and availability
+## Availability
 
-- A public or oEmbed answer is an observation of public content. It is not evidence of a native
-  Saved record.
-- Validate the size, the MIME type, the schema, the redirects and the URLs of a response.
-- Cache and revalidate according to an explicit policy.
-- Keep the raw response, or a blob reference to it, within the retention policy.
-- Embed HTML is for a front-end view of the post only. Do not take the text, the author or another
-  value out of it, and do not publish it.
-- Sanitize embed HTML before a client renders it, and never execute it on the server.
-- Keep provider access tokens out of request logs and cache keys.
-- When the official resolver is not enough, stop there. Do not parse undocumented private page data.
-- Tell deleted, private or inaccessible, temporarily unavailable, unsupported, malformed and
-  resolver-failed states apart when the evidence allows it.
+- A capture causes no request to the provider, and no lane reads embed or page data. A change of that needs a
+  decision of the owner.
+- Say only what the evidence shows. A text of the browser shows that the post could be read at that time. A link
+  shows nothing about the post.
 - Post availability is one of `active`, `deleted`, `private_or_inaccessible`, `author_unavailable`,
-  `temporarily_unavailable` or `unknown`.
-- Revalidate according to policy and provider terms. When the body can no longer be served, keep the
-  audit and provenance records that policy permits.
-- Publish the availability change of a preserved post so that downstream projections and indexes can
-  update. A capture that was never resolved publishes no source fact, only its operation report.
+  `temporarily_unavailable` or `unknown`. A captured post is `unknown`.
 - A user can attach a screenshot or a file. Store it as a user-uploaded artifact with its own
   provenance and access policy, and record the user's consent.
 
-Current behaviour: [`public-resolution`](specs/public-resolution.md) and
-[`re-resolution-jobs`](specs/re-resolution-jobs.md). The status vocabulary is in
+Current behaviour: [`social-source-publishing`](specs/social-source-publishing.md#the-snapshot) and
+[`read-routes`](specs/read-routes.md#a-post). The status vocabulary is in
 [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md#upstream-status-versus-preservation).
 
 ## Relations
@@ -78,12 +67,10 @@ Current behaviour: [`public-resolution`](specs/public-resolution.md) and
 - Model each provider post as its own source, and link reply, quote and repost relations by stable
   external ID.
 - Do not copy the content of a parent into a child as if the author of the child wrote it.
-- Resolve referenced public posts only within explicit budgets and permissions.
 - Store the relation to an unavailable parent as unresolved.
 - Knowledge can analyse a conversation. This service owns its provider structure and provenance.
 
-Current behaviour: [`relation-contract`](specs/relation-contract.md) and
-[`relation-graph-normalization`](specs/relation-graph-normalization.md).
+Current behaviour: [`archive-schema`](specs/archive-schema.md#posts-and-relations).
 
 ## Media
 
@@ -97,7 +84,7 @@ Current behaviour: [`relation-contract`](specs/relation-contract.md) and
 - Keep provider media apart from user-uploaded artifacts.
 - Report whether a record holds metadata only or complete media.
 
-Current behaviour: [`media-retention`](specs/media-retention.md) and
+No lane records media today. Raw objects: [`blob-deletion`](specs/blob-deletion.md) and
 [`privacy-deletion`](specs/privacy-deletion.md).
 
 ## Provider writes
@@ -186,9 +173,9 @@ and `social.source.removed.v1`. Current behaviour:
 Redact provider errors before a user sees them. Cover the parts of this list that a change touches:
 
 - connection, capability and reauthorization state, without secrets;
-- captures accepted, deduplicated, resolved, unavailable and failed;
-- acquisition method, resolution strategy, and resolver latency and failure class;
-- account sync pages, items and completeness, and relation resolution counts;
+- captures accepted, deduplicated and refused;
+- acquisition method;
+- account sync pages, items and completeness;
 - provider writes and the reconciliation of uncertain results;
 - Data Export counts, warnings, unknown sections and completeness;
 - media metadata and archive state;

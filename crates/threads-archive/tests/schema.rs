@@ -11,13 +11,12 @@ use ratatoskr_threads_archive::Database;
 use ratatoskr_threads_archive::test_support::{TestDatabase, admin_url};
 
 /// The relations AGENTS.md's persistence vocabulary declares, no more, no fewer.
-const DECLARED_TABLES: [&str; 29] = [
+const DECLARED_TABLES: [&str; 24] = [
     "account_budgets",
     "account_sync_checkpoints",
     "accounts",
     "blob_deletion_tasks",
     "captures",
-    "capture_resolutions",
     "credentials",
     "credential_audit",
     "deletion_effects",
@@ -29,24 +28,25 @@ const DECLARED_TABLES: [&str; 29] = [
     "inbox",
     "library_posts",
     "local_source_removals",
-    "media",
     "outbox",
     "post_relations",
     "post_revisions",
     "posts",
     "raw_objects",
-    "reresolution_items",
-    "reresolution_runs",
     "social_analysis_links",
     "social_source_revisions",
     "social_sources",
-    "tombstones",
 ];
 
-const INSERT_CAPTURE: &str = "insert into threads_archive.captures \
+/// A capture together with a post of its own.
+const INSERT_CAPTURE: &str = "with post as (insert into threads_archive.posts \
+       (post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
+       values (gen_random_uuid(), 'https://www.threads.net/@example/post/' || $3, 'post', \
+        'share_extension', 'explicit_user_capture', 'unknown') returning post_id) \
+     insert into threads_archive.captures \
      (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
-      saved_authority, client_source, status, captured_at) \
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())";
+      saved_authority, client_source, post_id, captured_at) \
+     select $1, $2, $3, $4, $5, $6, $7, $8, post_id, now() from post";
 
 const INSERT_POST: &str = "insert into threads_archive.posts \
      (post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
@@ -141,7 +141,7 @@ async fn fresh_apply_creates_every_declared_table_and_nothing_else() {
 }
 
 #[tokio::test]
-async fn lifecycle_schema_exposes_policy_deletion_reresolution_and_reprocessing_state() {
+async fn lifecycle_schema_exposes_deletion_and_reprocessing_state() {
     let test = TestDatabase::create().await.expect("a fresh test database");
     let pool = test.database.pool();
 
@@ -153,8 +153,6 @@ async fn lifecycle_schema_exposes_policy_deletion_reresolution_and_reprocessing_
         "export_reprocessing_items",
         "export_reprocessing_runs",
         "local_source_removals",
-        "reresolution_items",
-        "reresolution_runs",
     ];
     let missing: Vec<&str> = required
         .into_iter()
@@ -163,29 +161,6 @@ async fn lifecycle_schema_exposes_policy_deletion_reresolution_and_reprocessing_
     assert!(
         missing.is_empty(),
         "item-9 lifecycle tables are missing: {missing:?}"
-    );
-
-    let media_columns: Vec<(String,)> = sqlx::query_as(
-        "select column_name from information_schema.columns \
-         where table_schema = 'threads_archive' and table_name = 'media' \
-         and column_name = any($1) order by column_name",
-    )
-    .bind(vec![
-        "retention_class",
-        "retention_deadline",
-        "retention_reason",
-    ])
-    .fetch_all(pool)
-    .await
-    .expect("the media policy column query must answer");
-    assert_eq!(
-        media_columns,
-        vec![
-            ("retention_class".to_owned(),),
-            ("retention_deadline".to_owned(),),
-            ("retention_reason".to_owned(),),
-        ],
-        "media retention policy state must be explicit"
     );
 
     test.cleanup().await.expect("cleanup must drop");
@@ -238,7 +213,6 @@ async fn unknown_acquisition_method_is_refused_by_named_check() {
         .bind("carrier_pigeon")
         .bind("explicit_user_capture")
         .bind("ios_share_extension")
-        .bind("accepted")
         .execute(pool)
         .await;
     let error = refused.expect_err("an unknown acquisition method must be refused");
@@ -354,7 +328,6 @@ async fn every_documented_authority_value_inserts_including_explicit_user_captur
             .bind(acquisition)
             .bind("explicit_user_capture")
             .bind("ios_share_extension")
-            .bind("accepted")
             .execute(pool)
             .await;
         assert!(
@@ -373,7 +346,6 @@ async fn every_documented_authority_value_inserts_including_explicit_user_captur
             .bind("share_extension")
             .bind(authority)
             .bind("browser_extension")
-            .bind("accepted")
             .execute(pool)
             .await;
         assert!(
@@ -425,7 +397,6 @@ async fn public_resolution_is_accepted_on_provenance_tables() {
         .bind("public_resolution")
         .bind("explicit_user_capture")
         .bind("telegram")
-        .bind("accepted")
         .execute(pool)
         .await;
     assert!(
@@ -450,6 +421,43 @@ async fn public_resolution_is_accepted_on_provenance_tables() {
     test.cleanup().await.expect("cleanup must drop");
 }
 
+/// Only the extension saw the post, so no other lane can give it a text.
+#[tokio::test]
+async fn a_text_from_another_lane_than_the_extension_is_refused_by_named_check() {
+    let test = TestDatabase::create().await.expect("a fresh test database");
+    let pool = test.database.pool();
+    for (method, stored) in [("browser_extension", true), ("sent_link", false)] {
+        let capture = Uuid::now_v7();
+        sqlx::query(INSERT_CAPTURE)
+            .bind(capture)
+            .bind(Uuid::now_v7())
+            .bind(Uuid::now_v7().to_string())
+            .bind("https://www.threads.net/@example/post/example")
+            .bind("https://www.threads.net/@example/post/example")
+            .bind(method)
+            .bind("explicit_user_capture")
+            .bind(method)
+            .execute(pool)
+            .await
+            .expect("the capture stores");
+        let update = sqlx::query(
+            "update threads_archive.captures set post_text = 'Words' where capture_id = $1",
+        )
+        .bind(capture)
+        .execute(pool)
+        .await;
+        assert_eq!(update.is_ok(), stored, "{method}");
+        if let Err(error) = update {
+            assert!(
+                error
+                    .to_string()
+                    .contains("captures_only_the_extension_gives_a_text_check")
+            );
+        }
+    }
+    test.cleanup().await.expect("cleanup must drop");
+}
+
 #[tokio::test]
 async fn the_former_unknown_authority_value_is_refused() {
     let test = TestDatabase::create().await.expect("a fresh test database");
@@ -464,7 +472,6 @@ async fn the_former_unknown_authority_value_is_refused() {
         .bind("share_extension")
         .bind("unknown")
         .bind("browser_extension")
-        .bind("accepted")
         .execute(pool)
         .await;
     let error = refused.expect_err("the former unknown authority must be refused");

@@ -5,7 +5,7 @@
 1. Connect supported Threads accounts through official OAuth/capabilities.
 2. Archive own accessible posts/replies and their relation graph when permitted.
 3. Accept explicit captures from mobile/browser clients.
-4. Resolve public permalinks through supported mechanisms with provenance.
+4. Keep the text that the browser extension sends with a capture, and ask the provider nothing for a capture.
 5. Import user-provided Data Exports safely and support optional separately consented publishing.
 
 Goals 1 and 2 exist in code. The product does not offer them. It offers goals 3 and 4. The import of goal 5 exists in code, and its entry point waits for a decision of the owner; publishing does not exist.
@@ -23,18 +23,13 @@ Authoritative native Saved synchronization when no supported endpoint exists, pr
 - Raw exports/unknown records precede normalization.
 - Provider writes require separate capability, consent, idempotency, and audit.
 
-First slice: explicit public permalink -> resolution -> relation-aware SocialSource -> Knowledge indexing -> unavailable fallback.
+First slice: explicit capture with its text -> SocialSource -> Knowledge analysis; a link without a text is kept as it is.
 
 ## Item 9 lifecycle requirements
 
-- Media byte retention defaults to metadata-only and requires affirmative rights, supported
-  acquisition/type/MIME, sufficient URL lifetime, known finite sizes, owner budget, and explicit
-  action where required.
 - Capture/connection deletion must enumerate every owned table/blob class, refuse cross-owner or
   unknown targets without mutation, preserve shared holdings, erase final content and credentials,
   propagate one typed Knowledge removal fact, and replay idempotently.
-- Automatic public re-resolution must admit only due live retryable captures and reserve finite
-  item/request/byte/deadline/concurrency/provider budgets before I/O.
 - Parser reprocessing must verify the retained receipt and exact parser, make dry-run read-only and
   report-identical to apply, preserve omitted/unknown projections, checkpoint apply, and replay.
 

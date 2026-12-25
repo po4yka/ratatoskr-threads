@@ -14,10 +14,7 @@ use ratatoskr_threads_archive::capture::{
 };
 use ratatoskr_threads_archive::oauth::CapabilityAvailability;
 use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
-use ratatoskr_threads_archive::public_resolution::RawObjectStore;
-use ratatoskr_threads_archive::public_resolution::{
-    PARSER_VERSION, PublicPost, PublicResolutionStore,
-};
+use ratatoskr_threads_archive::raw_objects::RawObjectStore;
 use ratatoskr_threads_archive::test_support::TestDatabase;
 use uuid::Uuid;
 
@@ -240,21 +237,6 @@ async fn official_observation_atomically_swaps_a_captured_post_authority() {
         return;
     };
     let raw_root = raw_root();
-    let resolver = PublicResolutionStore::new(&test.database, RawObjectStore::new(&raw_root));
-    let permalink = capture_request.canonical_url().clone();
-    resolver
-        .record(
-            capture.capture_id,
-            &PublicPost {
-                provider_post_id: "own-post-001".to_owned(),
-                permalink: permalink.clone(),
-                parser_version: PARSER_VERSION,
-                relations: Vec::new(),
-            },
-            b"{\"fixture\":\"public\"}",
-        )
-        .await
-        .expect("public observation stores");
     let provider = FakeOfficialOwnContentProvider::with_pages(vec![page(
         "own-post-001",
         Some("watermark-swap"),
@@ -280,10 +262,11 @@ async fn official_observation_atomically_swaps_a_captured_post_authority() {
     .fetch_one(test.database.pool())
     .await
     .expect("capture link reads");
-    let event_count: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.outbox where payload ->> 'correlation_id' like 'capture:%'",
+    let facts: Vec<(String, String)> = sqlx::query_as(
+        "select payload #>> '{payload,source,acquisition}', payload #>> '{payload,source,text}' \
+         from threads_archive.outbox",
     )
-    .fetch_one(test.database.pool())
+    .fetch_all(test.database.pool())
     .await
     .expect("source facts read");
 
@@ -297,8 +280,8 @@ async fn official_observation_atomically_swaps_a_captured_post_authority() {
     );
     assert_eq!(retained_capture, 1);
     assert_eq!(
-        event_count, 2,
-        "authority swap must republish the source state"
+        facts,
+        [("official_api".to_owned(), "Synthetic own post".to_owned())]
     );
 
     test.cleanup().await.expect("cleanup");
@@ -313,7 +296,6 @@ async fn an_official_observation_gives_another_user_no_text() {
     let test = TestDatabase::create().await.expect("a disposable database");
     let account_id = insert_account(&test).await;
     let raw_root = raw_root();
-    let resolver = PublicResolutionStore::new(&test.database, RawObjectStore::new(&raw_root));
     let request = CaptureRequest::try_new(
         Uuid::now_v7(),
         "stranger".to_owned(),
@@ -323,39 +305,24 @@ async fn an_official_observation_gives_another_user_no_text() {
         ClientSource::IosShareExtension,
     )
     .expect("fixture capture is valid");
-    let SubmitOutcome::Created(capture) = CaptureStore::new(&test.database)
+    CaptureStore::new(&test.database)
         .submit(&request)
         .await
-        .expect("capture stores")
-    else {
-        return;
-    };
-    resolver
-        .record(
-            capture.capture_id,
-            &PublicPost {
-                provider_post_id: "own-post-001".to_owned(),
-                permalink: request.canonical_url().clone(),
-                parser_version: PARSER_VERSION,
-                relations: Vec::new(),
-            },
-            b"{\"fixture\":\"public\"}",
-        )
-        .await
-        .expect("public observation stores");
+        .expect("capture stores");
     let provider = FakeOfficialOwnContentProvider::with_pages(vec![page("own-post-001", None)]);
     OwnAccountSyncStore::new(test.database.clone(), RawObjectStore::new(&raw_root))
         .sync(&provider, account_id, &CapabilityAvailability::Available)
         .await
         .expect("official observation stores");
 
-    let texts: Vec<Option<String>> = sqlx::query_scalar(
-        "select payload #>> '{payload,source,text}' from threads_archive.outbox",
+    let foreign: i64 = sqlx::query_scalar(
+        "select count(*) from threads_archive.outbox where payload ->> 'tenant_id' = $1",
     )
-    .fetch_all(test.database.pool())
+    .bind(format!("user:{}", request.user_ref()))
+    .fetch_one(test.database.pool())
     .await
     .expect("the facts read");
-    assert_eq!(texts, [None]);
+    assert_eq!(foreign, 0, "the observation is no news for another owner");
 
     test.cleanup().await.expect("cleanup");
     tokio::fs::remove_dir_all(raw_root)

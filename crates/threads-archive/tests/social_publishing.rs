@@ -7,118 +7,23 @@
     reason = "assertions and synthetic fixture setup in an integration test"
 )]
 
+mod common;
+
 use ratatoskr_event_envelope::EventEnvelope;
-use ratatoskr_identifiers::{Extensions, SocialSourceId, TenantRef, WireTimestamp};
-use ratatoskr_social_contracts::{
-    AcquisitionMethod, CaptureCompleteness, SavedAuthority, SocialSourceAnalysisCompleted,
-    SocialSourceCaptured, SocialSourceUpdated, UpstreamAvailability,
-};
-use ratatoskr_threads_archive::capture::{
-    CaptureMethod, CaptureRequest, CaptureStore, ClientSource, SubmitOutcome,
-    UnavailabilityObservation,
-};
+use ratatoskr_identifiers::{Extensions, SocialSourceId, TenantRef, UserId, WireTimestamp};
+use ratatoskr_social_contracts::{SocialSourceAnalysisCompleted, SocialSourceCaptured};
+use ratatoskr_threads_archive::browser_capture_command::BrowserCaptureCommand;
+use ratatoskr_threads_archive::browser_capture_inbox::accept;
 use ratatoskr_threads_archive::knowledge::{CompletionLinkOutcome, KnowledgeCompletionStore};
-use ratatoskr_threads_archive::permalink::CanonicalizedUrl;
-use ratatoskr_threads_archive::public_resolution::{
-    PARSER_VERSION, PublicPost, PublicResolutionStore, RawObjectStore, RelationInput,
-};
 use ratatoskr_threads_archive::test_support::TestDatabase;
-use std::path::PathBuf;
 use uuid::Uuid;
-
-/// A synthetic oEmbed answer, whose HTML repeats the words of the post.
-const OEMBED: &[u8] = br#"{"html":"<blockquote>Public text</blockquote>"}"#;
-
-#[tokio::test]
-async fn resolved_capture_appends_contract_conformant_captured_fact() {
-    let database = TestDatabase::create()
-        .await
-        .expect("a disposable database is available");
-    let capture_id = capture(&database).await;
-    let raw_root = raw_root();
-    let store = PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root));
-    store
-        .record(capture_id, &post(), OEMBED)
-        .await
-        .expect("the public observation is preserved");
-    let (stored_text, evidence): (Option<String>, i64) = sqlx::query_as(
-        "select post.text_content, raw.byte_size from threads_archive.posts post \
-         join threads_archive.post_revisions revision on revision.post_id = post.post_id \
-         join threads_archive.raw_objects raw on raw.raw_object_id = revision.raw_object_id",
-    )
-    .fetch_one(database.database.pool())
-    .await
-    .expect("the resolved post reads");
-
-    let event: Option<(String, serde_json::Value)> = sqlx::query_as(
-        "select subject, payload from threads_archive.outbox \
-         where payload ->> 'correlation_id' = 'capture:' || $1::text",
-    )
-    .bind(capture_id)
-    .fetch_optional(database.database.pool())
-    .await
-    .expect("the outbox query answers");
-
-    database.cleanup().await.expect("cleanup succeeds");
-    tokio::fs::remove_dir_all(raw_root)
-        .await
-        .expect("raw fixture directory cleans up");
-
-    assert_eq!(
-        event.as_ref().map(|(subject, _)| subject.as_str()),
-        Some("evt.social.source.captured.v1"),
-        "a preserved capture must append its state-carried social fact"
-    );
-    let (_, body) = event.expect("the captured fact is present");
-    let envelope = EventEnvelope::from_json(
-        serde_json::to_vec(&body)
-            .expect("stored envelope re-serializes")
-            .as_slice(),
-    )
-    .expect("stored event is a valid envelope");
-    let fact = envelope
-        .payload_as::<SocialSourceCaptured>()
-        .expect("captured event has a typed social-source payload");
-    assert_eq!(fact.source.platform.to_string(), "threads");
-    assert_eq!(fact.source.acquisition, AcquisitionMethod::ShareExtension);
-    assert_eq!(
-        fact.source.saved_authority,
-        SavedAuthority::ExplicitUserCapture
-    );
-    assert_eq!(
-        fact.source.upstream_availability,
-        UpstreamAvailability::Available
-    );
-    assert!(fact.source.permalink.is_some());
-    assert!(fact.source.raw_blob.is_some());
-    assert_eq!(
-        stored_text, None,
-        "the embed HTML is not the text of the post"
-    );
-    assert_eq!(usize::try_from(evidence), Ok(OEMBED.len()));
-    assert_eq!(fact.source.text, None);
-    assert!(!body.to_string().contains("blockquote"));
-    assert_eq!(fact.source.completeness, CaptureCompleteness::Partial);
-    let codes = fact
-        .source
-        .warnings
-        .iter()
-        .map(|warning| warning.code.to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(codes, ["social.source.text_not_available"]);
-}
 
 #[tokio::test]
 async fn matching_knowledge_completion_links_once_to_the_exact_source_revision() {
     let database = TestDatabase::create()
         .await
         .expect("a disposable database is available");
-    let capture_id = capture(&database).await;
-    let raw_root = raw_root();
-    PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root))
-        .record(capture_id, &post(), OEMBED)
-        .await
-        .expect("the public observation is preserved");
+    let capture_id = capture(&database, Uuid::now_v7(), "Words").await;
     let captured = captured_fact(&database, capture_id).await;
     let completion = SocialSourceAnalysisCompleted {
         owner: captured.source.owner,
@@ -147,9 +52,6 @@ async fn matching_knowledge_completion_links_once_to_the_exact_source_revision()
     .expect("the persisted completion linkage is retrievable");
 
     database.cleanup().await.expect("cleanup succeeds");
-    tokio::fs::remove_dir_all(raw_root)
-        .await
-        .expect("raw fixture directory cleans up");
 
     assert_eq!(first, CompletionLinkOutcome::Linked);
     assert_eq!(replay, CompletionLinkOutcome::Duplicate);
@@ -167,95 +69,14 @@ async fn matching_knowledge_completion_links_once_to_the_exact_source_revision()
 }
 
 #[tokio::test]
-async fn post_tombstone_appends_deleted_upstream_update_without_erasing_evidence() {
-    let database = TestDatabase::create()
-        .await
-        .expect("a disposable database is available");
-    let capture_id = capture(&database).await;
-    let raw_root = raw_root();
-    PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root))
-        .record(capture_id, &post(), OEMBED)
-        .await
-        .expect("the public observation is preserved");
-    CaptureStore::new(&database.database)
-        .record_observation(
-            capture_id,
-            &UnavailabilityObservation::deleted("provider-gone".to_owned())
-                .expect("fixture deletion evidence is valid"),
-        )
-        .await
-        .expect("the provider deletion is recorded");
-    let events: Vec<(String, serde_json::Value)> = sqlx::query_as(
-        "select subject, payload from threads_archive.outbox \
-         where payload ->> 'correlation_id' = 'capture:' || $1::text order by position",
-    )
-    .bind(capture_id)
-    .fetch_all(database.database.pool())
-    .await
-    .expect("the outbox query answers");
-    let preserved_evidence: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.post_revisions where post_id = \
-         (select post_id from threads_archive.captures where capture_id = $1)",
-    )
-    .bind(capture_id)
-    .fetch_one(database.database.pool())
-    .await
-    .expect("the resolved post remains");
-
-    database.cleanup().await.expect("cleanup succeeds");
-    tokio::fs::remove_dir_all(raw_root)
-        .await
-        .expect("raw fixture directory cleans up");
-
-    assert_eq!(
-        events.len(),
-        2,
-        "a tombstone must append exactly one new fact"
-    );
-    assert_eq!(events[1].0, "evt.social.source.updated.v1");
-    let envelope = EventEnvelope::from_json(
-        serde_json::to_vec(&events[1].1)
-            .expect("stored envelope re-serializes")
-            .as_slice(),
-    )
-    .expect("updated outbox row is a valid envelope");
-    let update = envelope
-        .payload_as::<SocialSourceUpdated>()
-        .expect("updated event has a typed social-source payload");
-    assert_eq!(
-        update.source.upstream_availability,
-        UpstreamAvailability::DeletedUpstream
-    );
-    assert_eq!(preserved_evidence, 1);
-    assert!(update.source.raw_blob.is_some());
-    assert!(
-        events
-            .iter()
-            .all(|(kind, _)| kind != "evt.social.source.removed.v1")
-    );
-}
-
-#[tokio::test]
 async fn foreign_or_stale_knowledge_completion_does_not_link() {
     let database = TestDatabase::create()
         .await
         .expect("a disposable database is available");
-    let capture_id = capture(&database).await;
-    let raw_root = raw_root();
-    let resolution = PublicResolutionStore::new(&database.database, RawObjectStore::new(&raw_root));
-    resolution
-        .record(capture_id, &post(), OEMBED)
-        .await
-        .expect("the first public observation is preserved");
+    let owner = Uuid::now_v7();
+    let capture_id = capture(&database, owner, "Words").await;
     let original = captured_fact(&database, capture_id).await;
-    resolution
-        .record(
-            capture_id,
-            &post_with_relation(),
-            br#"{"html":"<blockquote>Changed public text</blockquote>"}"#,
-        )
-        .await
-        .expect("the changed public observation is preserved");
+    capture(&database, owner, "Changed words").await;
     let store = KnowledgeCompletionStore::new(&database.database);
     let older_exact = SocialSourceAnalysisCompleted {
         owner: original.source.owner,
@@ -292,9 +113,6 @@ async fn foreign_or_stale_knowledge_completion_does_not_link() {
             .expect("the linkage query answers");
 
     database.cleanup().await.expect("cleanup succeeds");
-    tokio::fs::remove_dir_all(raw_root)
-        .await
-        .expect("raw fixture directory cleans up");
 
     assert_eq!(exact, CompletionLinkOutcome::Linked);
     assert_eq!(foreign, CompletionLinkOutcome::Rejected);
@@ -313,7 +131,7 @@ async fn late_knowledge_completion_cannot_resurrect_a_locally_removed_source() {
         "insert into threads_archive.posts \
          (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
          values ($1, 'late-completion-post', 'https://www.threads.net/@safe/post/late', 'post', \
-          'public_resolution', 'explicit_user_capture', 'active')",
+          'share_extension', 'explicit_user_capture', 'active')",
     )
     .bind(post_id)
     .execute(database.database.pool())
@@ -405,40 +223,11 @@ async fn late_knowledge_completion_cannot_resurrect_a_locally_removed_source() {
     database.cleanup().await.expect("cleanup succeeds");
 }
 
-#[tokio::test]
-async fn unavailable_only_capture_does_not_append_social_source_fact() {
-    let database = TestDatabase::create()
-        .await
-        .expect("a disposable database is available");
-    let capture_id = capture(&database).await;
-    CaptureStore::new(&database.database)
-        .record_observation(
-            capture_id,
-            &UnavailabilityObservation::deleted("provider-gone".to_owned())
-                .expect("fixture deletion evidence is valid"),
-        )
-        .await
-        .expect("the unavailable fallback is preserved");
-    let facts: i64 = sqlx::query_scalar(
-        "select count(*) from threads_archive.outbox \
-         where payload ->> 'correlation_id' = 'capture:' || $1::text",
-    )
-    .bind(capture_id)
-    .fetch_one(database.database.pool())
-    .await
-    .expect("the outbox query answers");
-    database.cleanup().await.expect("cleanup succeeds");
-
-    assert_eq!(
-        facts, 0,
-        "unavailable-only captures have no normalized source fact"
-    );
-}
-
 async fn captured_fact(database: &TestDatabase, capture_id: Uuid) -> SocialSourceCaptured {
     let body: serde_json::Value = sqlx::query_scalar(
         "select payload from threads_archive.outbox \
-         where payload ->> 'correlation_id' = 'capture:' || $1::text",
+         where payload ->> 'correlation_id' = 'capture:' || $1::text \
+           and subject like 'evt.social.%'",
     )
     .bind(capture_id)
     .fetch_one(database.database.pool())
@@ -455,48 +244,21 @@ async fn captured_fact(database: &TestDatabase, capture_id: Uuid) -> SocialSourc
         .expect("stored event has a typed captured payload")
 }
 
-async fn capture(database: &TestDatabase) -> Uuid {
-    let request = CaptureRequest::try_new(
-        Uuid::now_v7(),
-        "social-publishing".to_owned(),
-        "https://www.threads.net/@example/post/Dz9qL",
-        None,
-        CaptureMethod::ShareExtension,
-        ClientSource::IosShareExtension,
-    )
-    .expect("fixture capture is valid");
-    let outcome = CaptureStore::new(&database.database)
-        .submit(&request)
+/// Stores a capture of the one test post, whose text the browser of `owner` showed.
+async fn capture(database: &TestDatabase, owner: Uuid, text: &str) -> Uuid {
+    let mut command = common::threads_command(Uuid::now_v7());
+    command.tenant_id = Some(TenantRef::of_user(UserId(owner)));
+    command.payload.insert("text".to_owned(), text.into());
+    let command = BrowserCaptureCommand::parse(&command).expect("a valid command");
+    let mut transaction = database
+        .database
+        .pool()
+        .begin()
         .await
-        .expect("fixture capture inserts");
-    let SubmitOutcome::Created(capture) = outcome else {
-        panic!("fixture capture must be new");
-    };
-    capture.capture_id
-}
-
-fn post() -> PublicPost {
-    let permalink = CanonicalizedUrl::try_from("https://www.threads.net/@example/post/Dz9qL")
-        .expect("fixture permalink normalizes");
-    PublicPost {
-        provider_post_id: "Dz9qL".to_owned(),
-        permalink: permalink.permalink().clone(),
-        parser_version: PARSER_VERSION,
-        relations: Vec::new(),
-    }
-}
-
-fn post_with_relation() -> PublicPost {
-    let mut post = post();
-    post.relations.push(RelationInput {
-        referencing_provider_post_id: post.provider_post_id.clone(),
-        relation_kind: "quote".to_owned(),
-        target_provider_post_id: "Quoted1".to_owned(),
-        target_permalink: None,
-    });
-    post
-}
-
-fn raw_root() -> PathBuf {
-    std::env::temp_dir().join(format!("ratatoskr-threads-social-{}", Uuid::now_v7()))
+        .expect("a transaction");
+    let capture_id = accept(&mut transaction, &command)
+        .await
+        .expect("the capture stores");
+    transaction.commit().await.expect("the capture commits");
+    capture_id
 }

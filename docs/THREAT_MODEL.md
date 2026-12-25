@@ -8,7 +8,7 @@ OAuth credentials, own/private content, captures/notes, relation graph, Data Exp
 
 - **Credential/account mix-up:** PKCE/state, encrypted least-privilege tokens, exact binding, refresh/revoke.
 - **Unauthorized write:** separate scope/consent, idempotency, current capability check, audit.
-- **Privacy bypass/hidden scraping:** prohibit passwords/cookies/hidden endpoints; supported APIs/public resolution only.
+- **Privacy bypass/hidden scraping:** prohibit passwords/cookies/hidden endpoints; supported APIs only, and no provider request for a capture.
 - **Malicious URL/archive:** strict classification plus file/count/size/decompression/path limits and isolated parsing.
 - **Graph abuse/cycles:** bounded traversal, stable IDs, cycle detection, no recursive unbounded fetch.
 - **Sensitive content leak:** owner authorization, protected blobs, safe events/logs, deletion propagation.
@@ -19,12 +19,12 @@ Re-review for messaging, broad follower graph, automated publishing, private med
 
 ## Item 9 controls and residual risk
 
-- Media URLs, redirects, MIME, declared/actual size, digest, and storage budget fail closed before
-  durable attachment. Shared content-addressed bytes are not deleted while referenced.
+- Shared content-addressed bytes are not deleted while referenced.
+- The text of a capture comes from the device of its owner and is hostile, owner-scoped input. It is never part
+  of the shared post record.
 - Privacy operations bind owner and target under lock, keep audit content-free, erase ciphertext and
   content-bearing projections, and prevent late Knowledge completion from resurrection.
-- Re-resolution cannot retry private/deleted/unsupported/removed sources and cannot start after any
-  run/provider budget is exhausted. No cookie, private endpoint, or browser session is introduced.
+- No cookie, private endpoint, or browser session of the service is used.
 - Export reprocessing verifies retained hash/length and exact parser; dry-run cannot write. Reports
   exclude bodies, notes, credentials, raw bytes, and private filesystem paths.
 

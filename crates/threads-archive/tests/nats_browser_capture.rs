@@ -1,18 +1,14 @@
 //! Real broker and database proof for the Threads browser-capture consumer.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use ratatoskr_service_runtime::ComponentState;
 use ratatoskr_social_contracts::SocialCaptureProvider;
-use ratatoskr_threads_archive::capture_resolution::{CaptureResolver, ResolverPolicy};
 use ratatoskr_threads_archive::nats::{
     self, ACKS_DURABLE, ACKS_SUBJECT, COMMAND_STREAM, COMMAND_SUBJECT, CONSUMER_NAME,
 };
-use ratatoskr_threads_archive::public_resolution::{ApprovedOembedClient, RawObjectStore};
 use ratatoskr_threads_archive::removal_acknowledgement::ResendPolicy;
-use ratatoskr_threads_archive::test_support::fake_oembed::{FakeOembed, FakeReply};
 use ratatoskr_threads_archive::test_support::{TestDatabase, nats_url};
 use uuid::Uuid;
 
@@ -360,29 +356,6 @@ async fn next_matching(
     }
 }
 
-/// Adds the capture resolver to `worker`, as the service runs it beside the bus tasks.
-#[expect(
-    clippy::expect_used,
-    reason = "test helper: a resolver that cannot start is the failure"
-)]
-fn spawn_resolver(worker: &mut Worker, database: &TestDatabase, fake: &FakeOembed) {
-    let raw_root = std::env::temp_dir().join(format!("ratatoskr-threads-raw-{}", Uuid::now_v7()));
-    let resolver = Arc::new(CaptureResolver::new(
-        database.database.clone(),
-        ApprovedOembedClient::for_loopback_test(&fake.endpoint()).expect("a loopback endpoint"),
-        RawObjectStore::new(raw_root),
-        ResolverPolicy {
-            max_attempts: 5,
-            batch_size: 8,
-            poll_interval: Duration::from_millis(20),
-        },
-    ));
-    worker.tasks.spawn("resolver", move |attempt| {
-        let resolver = Arc::clone(&resolver);
-        async move { resolver.run(attempt).await }
-    });
-}
-
 #[tokio::test]
 async fn command_to_terminal_report_and_source_fact() {
     let _broker = BROKER.lock().await;
@@ -401,11 +374,7 @@ async fn command_to_terminal_report_and_source_fact() {
         .await
         .expect("subscribing to captured facts");
 
-    let fake = FakeOembed::start(PERMALINK, vec![FakeReply::Oembed])
-        .await
-        .expect("the fake oEmbed endpoint binds");
-    let mut worker = start_worker(&database).await;
-    spawn_resolver(&mut worker, &database, &fake);
+    let worker = start_worker(&database).await;
 
     let command = threads_command(Uuid::now_v7());
     let operation = command
@@ -459,7 +428,6 @@ async fn command_to_terminal_report_and_source_fact() {
         ),
         "the report points at the source the fact announced"
     );
-    assert_eq!(fake.requests(), 1);
 
     worker.stop().await;
     database

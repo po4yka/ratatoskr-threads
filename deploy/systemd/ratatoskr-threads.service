@@ -56,8 +56,6 @@ UMask=0077
 # /mnt/nvme/ratatoskr/logs 0770 root:ratatoskr (ratatoskr-platform deploy/README.md step 1), so
 # without it this process cannot reach its own nkey seed. `Group=` sets the primary group only.
 SupplementaryGroups=ratatoskr
-# The raw answers of the public oEmbed surface. The service writes no other file.
-ReadWritePaths=/mnt/nvme/ratatoskr/blobs/ratatoskr-threads
 ReadOnlyPaths=/etc/ratatoskr/threads.nkey
 
 [Install]

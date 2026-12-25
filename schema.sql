@@ -30,7 +30,7 @@ create schema threads_archive;
 
 comment on schema threads_archive is
     'State owned exclusively by ratatoskr-threads. Accounts, own posts and replies, captures, '
-    'public resolutions, Data Export imports, raw evidence, tombstones, and the event machinery.';
+    'Data Export imports, raw evidence, and the event machinery.';
 
 -- ---------------------------------------------------------------------------------------------
 -- accounts
@@ -131,7 +131,7 @@ comment on table threads_archive.account_sync_checkpoints is
 -- raw_objects
 -- ---------------------------------------------------------------------------------------------
 --
--- Raw evidence before normalization: resolver responses, API payloads, export sections, unknown
+-- Raw evidence before normalization: API payloads, export sections, unknown
 -- records preserved for future parser versions, and separately-provenanced user uploads.
 
 create table threads_archive.raw_objects (
@@ -144,7 +144,7 @@ create table threads_archive.raw_objects (
     observed_at   timestamptz not null,
     constraint raw_objects_object_kind_check
         check (object_kind in
-            ('oembed_response', 'api_response', 'export_archive', 'export_section', 'unknown_export_record',
+            ('api_response', 'export_archive', 'export_section', 'unknown_export_record',
              'user_upload'))
 );
 
@@ -155,8 +155,9 @@ comment on table threads_archive.raw_objects is
 -- posts
 -- ---------------------------------------------------------------------------------------------
 --
--- Normalized provider posts: own posts and replies from the official lane or public posts reached
--- through supported resolution. Provenance is mandatory on every row.
+-- One row for each provider post, shared by every owner who holds it: own posts and replies from the
+-- official lane, posts of a Data Export, and posts that somebody captured. A text that a browser
+-- showed is not here, because only the owner of that capture may see it.
 
 create table threads_archive.posts (
     post_id            uuid        primary key,
@@ -208,7 +209,7 @@ create table threads_archive.post_revisions (
 );
 
 comment on table threads_archive.post_revisions is
-    'Append-only normalized projections of immutable public/provider raw evidence.';
+    'Append-only normalized projections of immutable provider raw evidence.';
 
 comment on constraint posts_acquisition_method_check on threads_archive.posts is
     'How this record was obtained. Closed vocabulary; never silently upgraded. The values equal '
@@ -216,8 +217,8 @@ comment on constraint posts_acquisition_method_check on threads_archive.posts is
     'capture-client lane.';
 comment on constraint posts_saved_authority_check on threads_archive.posts is
     'What the acquisition proves about saved state, equal to the published social-contract '
-    'grammar value for value: explicit_user_capture and public_resolution records may never '
-    'exceed explicit_user_capture; official_api own-account records may carry '
+    'grammar value for value: records of a capture may never exceed '
+    'explicit_user_capture; official_api own-account records may carry '
     'authoritative_platform_state; exports prove export_observation; monolith migrations prove '
     'legacy_observation. Threads exposes no native Saved surface, so no value asserts '
     'membership in one.';
@@ -254,55 +255,6 @@ comment on constraint post_relations_relation_kind_check on threads_archive.post
     'losslessly instead of being refused or misfiled.';
 
 -- ---------------------------------------------------------------------------------------------
--- media
--- ---------------------------------------------------------------------------------------------
---
--- Media metadata attached to one post. Media-byte archival is a separate capability: media_state
--- states honestly whether only metadata or complete bytes are held.
-
-create table threads_archive.media (
-    media_id          uuid        primary key,
-    post_id           uuid        not null,
-    provider_media_id text,
-    media_kind        text        not null,
-    ordinal           integer     not null default 0,
-    mime_type         text,
-    width_px          integer,
-    height_px         integer,
-    duration_ms       bigint,
-    blob_ref          text,
-    content_hash      bytea,
-    byte_size         bigint,
-    media_state       text        not null,
-    retention_class   text        not null default 'metadata_only',
-    retention_deadline timestamptz,
-    retention_reason  text,
-    observed_at       timestamptz not null,
-    constraint media_post_ordinal_key unique (post_id, ordinal),
-    constraint media_post_id_fkey foreign key (post_id)
-        references threads_archive.posts (post_id),
-    constraint media_media_kind_check
-        check (media_kind in ('image', 'video', 'carousel')),
-    constraint media_media_state_check
-        check (media_state in ('metadata_only', 'bytes_archived')),
-    constraint media_retention_class_check
-        check (retention_class in ('metadata_only', 'explicit_archive', 'policy_archive')),
-    constraint media_retention_reason_check
-        check (retention_reason is null or length(retention_reason) between 1 and 64),
-    constraint media_archived_evidence_check check (
-        (media_state = 'metadata_only' and blob_ref is null and content_hash is null
-            and byte_size is null and retention_class = 'metadata_only')
-        or
-        (media_state = 'bytes_archived' and blob_ref is not null and content_hash is not null
-            and byte_size is not null and byte_size >= 0
-            and retention_class in ('explicit_archive', 'policy_archive'))
-    )
-);
-
-comment on table threads_archive.media is
-    'Per-post media metadata. bytes_archived claims completeness of bytes, never provider authority.';
-
--- ---------------------------------------------------------------------------------------------
 -- captures
 -- ---------------------------------------------------------------------------------------------
 --
@@ -313,23 +265,17 @@ comment on table threads_archive.media is
 create table threads_archive.captures (
     capture_id         uuid        primary key,
     user_ref           uuid        not null,
-    post_id            uuid,
+    post_id            uuid        not null,
     idempotency_key    text        not null,
     canonical_url      text        not null,
     original_url       text        not null,
     acquisition_method text        not null,
     saved_authority    text        not null,
     client_source      text        not null,
-    status             text        not null,
     note               text,
+    post_text          text,
     captured_at        timestamptz not null,
-    next_resolution_at timestamptz,
-    operation_id          uuid,
-    command_id            uuid,
-    resolution_attempts   integer     not null default 0,
-    operation_reported_at timestamptz,
     created_at         timestamptz not null default now(),
-    constraint captures_resolution_attempts_check check (resolution_attempts >= 0),
     constraint captures_post_id_fkey foreign key (post_id)
         references threads_archive.posts (post_id),
     constraint captures_user_ref_idempotency_key_key unique (user_ref, idempotency_key),
@@ -345,36 +291,27 @@ create table threads_archive.captures (
         check (client_source in
             ('ios_share_extension', 'android_share_target', 'browser_extension', 'sent_link',
              'telegram')),
-    constraint captures_status_check
-        check (status in ('accepted', 'resolved', 'unavailable', 'failed'))
+    constraint captures_only_the_extension_gives_a_text_check
+        check (post_text is null or acquisition_method = 'browser_extension')
 );
 
 comment on table threads_archive.captures is
-    'Explicit user captures. post_id stays open while the item is unresolved or unavailable. '
-    'original_url preserves the submitted URL text byte-for-byte beside the canonical permalink.';
+    'Explicit user captures. original_url preserves the submitted URL text byte-for-byte beside the '
+    'canonical permalink.';
 
-comment on column threads_archive.captures.operation_id is
-    'The Platform operation a capture command started; null for captures that no '
-    'Platform operation waits for. Exactly one terminal report is queued per operation.';
-comment on column threads_archive.captures.command_id is
-    'The Platform command that started operation_id, the causation of every report.';
-comment on column threads_archive.captures.resolution_attempts is
-    'Transient public-resolution failures so far; the configured maximum ends in a terminal report.';
-comment on column threads_archive.captures.operation_reported_at is
-    'When the terminal report was queued. Set in the same statement that inserts the report, so '
-    'a redelivery or a crash can only report, never report twice.';
-
--- The resolver claims the unreported operations that are due. The predicate stops at the
--- reporting guard rather than at the accepted status, because a capture that was already
--- recorded as resolved or unavailable but not yet reported must be claimed to be reported.
-create index captures_resolution_due_idx
-    on threads_archive.captures (next_resolution_at)
-    where operation_id is not null and operation_reported_at is null;
+comment on column threads_archive.captures.post_text is
+    'The text of the post as the browser of this owner showed it at captured_at. The device states '
+    'it, not the provider, so it counts for this owner only. Null when the capture had none.';
 
 -- The captures of one post of one owner. The sixth part of a canonical URL is the post code, which
 -- is the provider identity of a captured post.
 create index captures_owner_post_idx
     on threads_archive.captures (user_ref, split_part(canonical_url, '/', 6), captured_at desc);
+
+-- The texts among them, so that the newest one is found without a sort.
+create index captures_owner_text_idx
+    on threads_archive.captures (user_ref, split_part(canonical_url, '/', 6), captured_at desc)
+    where post_text is not null;
 
 comment on constraint captures_acquisition_method_check on threads_archive.captures is
     'How the capture reached this service. Closed vocabulary; enforced by the database. The '
@@ -386,40 +323,12 @@ comment on constraint captures_saved_authority_check on threads_archive.captures
     'membership in a native platform Saved list.';
 
 -- ---------------------------------------------------------------------------------------------
--- capture_resolutions
--- ---------------------------------------------------------------------------------------------
---
--- One row per supported public-resolution attempt against a capture. A failed or partial
--- resolution is stored truthfully; it never deletes or downgrades the capture itself.
-
-create table threads_archive.capture_resolutions (
-    resolution_id    uuid        primary key,
-    capture_id       uuid        not null,
-    outcome          text        not null,
-    resolver_version text,
-    raw_object_id    uuid,
-    observed_at      timestamptz not null,
-    constraint capture_resolutions_capture_id_fkey foreign key (capture_id)
-        references threads_archive.captures (capture_id),
-    constraint capture_resolutions_raw_object_id_fkey foreign key (raw_object_id)
-        references threads_archive.raw_objects (raw_object_id),
-    constraint capture_resolutions_outcome_check
-        check (outcome in ('resolved', 'partial', 'unavailable', 'resolver_failed'))
-);
-
-create index capture_resolutions_capture_idx
-    on threads_archive.capture_resolutions (capture_id, observed_at desc);
-
-comment on table threads_archive.capture_resolutions is
-    'Public resolver/oEmbed observations per capture, with the raw response kept as evidence.';
-
--- ---------------------------------------------------------------------------------------------
 -- social-source projections
 -- ---------------------------------------------------------------------------------------------
 --
--- One tenant can hold a provider post through several capture intents. The
--- projection keeps that library identity stable while its revisions are
--- append-only, allowing the outbox and Knowledge linkage to name exact facts.
+-- One tenant can hold a provider post through several capture intents. The projection keeps that
+-- library identity stable. It has one revision for each content that was published, so that the
+-- linkage of Knowledge names an exact fact.
 
 create table threads_archive.social_sources (
     social_source_id uuid        primary key,
@@ -450,7 +359,8 @@ create table threads_archive.social_source_revisions (
 );
 
 comment on table threads_archive.social_source_revisions is
-    'Immutable published normalized source revisions, keyed by the digest Knowledge uses for linkage.';
+    'Published source revisions, keyed by the digest Knowledge uses for linkage. observed_at is the '
+    'last time that this content was published, and snapshot is what that fact said.';
 
 create table threads_archive.social_analysis_links (
     completion_event_id uuid        primary key,
@@ -532,9 +442,8 @@ comment on table threads_archive.export_records is
 -- library_posts
 -- ---------------------------------------------------------------------------------------------
 --
--- The posts that the read routes list for one owner. `posts` is shared between owners and has no row
--- for a capture that did not resolve, so neither the list, its order nor an owner's own evidence can
--- come from there.
+-- The posts that the read routes list for one owner. `posts` is shared between owners, so neither
+-- the list, its order nor an owner's own evidence can come from there.
 
 create table threads_archive.library_posts (
     source_id        uuid        primary key,
@@ -544,6 +453,7 @@ create table threads_archive.library_posts (
     collected_at     timestamptz not null,
     data_export_id   uuid,
     export_text      text,
+    exported_at      timestamptz,
     relations        jsonb       not null default '[]',
     constraint library_posts_user_post_key unique (user_ref, provider_post_id),
     constraint library_posts_data_export_id_fkey foreign key (data_export_id)
@@ -559,42 +469,11 @@ comment on table threads_archive.library_posts is
 comment on column threads_archive.library_posts.data_export_id is
     'The first data export of this owner that named the post; null while only a capture holds it.';
 comment on column threads_archive.library_posts.export_text is
-    'The text from the data exports of this owner. No other lane supplies a text.';
+    'The text from the data exports of this owner. It wins over the text of a capture.';
+comment on column threads_archive.library_posts.exported_at is
+    'When the newest data export of this owner that named the post was received.';
 comment on column threads_archive.library_posts.relations is
     'The relations that this owner''s captures and data exports observed, never those of another owner.';
-
--- ---------------------------------------------------------------------------------------------
--- tombstones
--- ---------------------------------------------------------------------------------------------
---
--- Upstream availability over time. Missing partial API/resolver output is not deletion evidence:
--- only an observed tombstone records deleted or unavailable state.
-
-create table threads_archive.tombstones (
-    tombstone_id     uuid        primary key,
-    post_id          uuid,
-    capture_id       uuid,
-    availability     text        not null,
-    reason_code      text,
-    resolver_version text,
-    observed_at      timestamptz not null,
-    constraint tombstones_post_id_fkey foreign key (post_id)
-        references threads_archive.posts (post_id),
-    constraint tombstones_capture_id_fkey foreign key (capture_id)
-        references threads_archive.captures (capture_id),
-    constraint tombstones_subject_check
-        check (post_id is not null or capture_id is not null),
-    constraint tombstones_availability_check
-        check (availability in
-            ('active', 'deleted', 'private_or_inaccessible', 'author_unavailable',
-             'temporarily_unavailable', 'unknown'))
-);
-
-create index tombstones_capture_idx
-    on threads_archive.tombstones (capture_id, observed_at desc);
-
-comment on table threads_archive.tombstones is
-    'Upstream availability over time. Absence of a newer observation never implies deletion.';
 
 -- ---------------------------------------------------------------------------------------------
 -- outbox
@@ -734,7 +613,7 @@ comment on table threads_archive.deletion_effects is
 create table threads_archive.local_source_removals (
     user_ref         uuid        not null,
     social_source_id uuid        not null,
-    post_id          uuid,
+    post_id          uuid        not null,
     operation_id     uuid        not null,
     reason           text        not null,
     removed_at       timestamptz not null,
@@ -746,9 +625,8 @@ create table threads_archive.local_source_removals (
 );
 
 comment on table threads_archive.local_source_removals is
-    'Content-free local-library removal guard; distinct from provider availability tombstones. '
-    'removed_at is the last removal, and a capture command that Platform issued before it is refused. '
-    'post_id is null when the capture was never resolved.';
+    'Content-free local-library removal guard; distinct from a deletion at the provider. '
+    'removed_at is the last removal, and a capture command that Platform issued before it is refused.';
 
 create table threads_archive.blob_deletion_tasks (
     task_id            uuid        primary key,
@@ -774,60 +652,6 @@ create table threads_archive.blob_deletion_tasks (
 
 comment on table threads_archive.blob_deletion_tasks is
     'Durable idempotent deletion of an unreferenced service-owned content-addressed object.';
-
-create table threads_archive.reresolution_runs (
-    run_id               uuid        primary key,
-    user_ref             uuid        not null,
-    state                text        not null,
-    max_items            integer     not null,
-    max_requests         integer     not null,
-    max_response_bytes   bigint      not null,
-    max_concurrency      integer     not null,
-    deadline_at          timestamptz not null,
-    items_admitted       integer     not null default 0,
-    requests_reserved    integer     not null default 0,
-    response_bytes       bigint      not null default 0,
-    started_at           timestamptz not null default now(),
-    finished_at          timestamptz,
-    constraint reresolution_runs_state_check
-        check (state in ('running', 'completed', 'completed_with_failures', 'failed')),
-    constraint reresolution_runs_positive_limits_check check (
-        max_items > 0 and max_requests > 0 and max_response_bytes > 0 and max_concurrency > 0
-    ),
-    constraint reresolution_runs_counters_check check (
-        items_admitted >= 0 and items_admitted <= max_items
-        and requests_reserved >= 0 and requests_reserved <= max_requests
-        and response_bytes >= 0 and response_bytes <= max_response_bytes
-    )
-);
-
-comment on table threads_archive.reresolution_runs is
-    'Finite owner-scoped public re-resolution budget and bounded aggregate outcome.';
-
-create table threads_archive.reresolution_items (
-    run_id          uuid        not null,
-    capture_id      uuid        not null,
-    state           text        not null,
-    skip_reason     text,
-    attempt_count   integer     not null default 0,
-    response_bytes  bigint      not null default 0,
-    claimed_at      timestamptz,
-    finished_at     timestamptz,
-    primary key (run_id, capture_id),
-    constraint reresolution_items_run_id_fkey foreign key (run_id)
-        references threads_archive.reresolution_runs (run_id),
-    constraint reresolution_items_state_check
-        check (state in ('candidate', 'claimed', 'updated', 'unchanged', 'skipped', 'failed')),
-    constraint reresolution_items_skip_reason_check
-        check (skip_reason is null or skip_reason in
-            ('not_due', 'not_live', 'privacy_terminal', 'unsupported', 'item_budget',
-             'request_budget', 'byte_budget', 'deadline', 'concurrency', 'provider_budget')),
-    constraint reresolution_items_counters_check
-        check (attempt_count >= 0 and response_bytes >= 0)
-);
-
-comment on table threads_archive.reresolution_items is
-    'Deterministic candidate and outcome evidence; capture_id remains after local deletion for audit.';
 
 create table threads_archive.export_reprocessing_runs (
     reprocessing_run_id uuid        primary key,

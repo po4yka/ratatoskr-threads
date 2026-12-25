@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 mod ports;
 
 use ports::free_port;
-use ratatoskr_threads_archive::test_support::{TestDatabase, nats_url, raw_object_root};
+use ratatoskr_threads_archive::test_support::{TestDatabase, nats_url};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ratatoskr-threads-archive");
 const READY_TIMEOUT: Duration = Duration::from_mins(1);
@@ -58,10 +58,6 @@ async fn spawn_service_on(
             format!("127.0.0.1:{api_port}"),
         )
         .env("RATATOSKR__BUS__URL", bus_url)
-        .env(
-            "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT",
-            raw_object_root(),
-        )
         .stdout(log.try_clone().expect("the log handle clones"))
         .stderr(log)
         .spawn()
@@ -249,10 +245,6 @@ async fn check_config_exits_0_binding_no_port() {
         .arg("check-config")
         .env("RATATOSKR__STORAGE__DATABASE_URL", test_url(test.name()))
         .env("RATATOSKR__BUS__URL", nats_url())
-        .env(
-            "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT",
-            raw_object_root(),
-        )
         .output()
         .expect("check-config runs");
 
@@ -508,11 +500,6 @@ fn the_shipped_example_loads() {
         Some("postgres://ratatoskr_threads:CHANGE-ME@127.0.0.1:5432/ratatoskr"),
         "the service connects as its own role to the one shared database, and the secret is a placeholder"
     );
-    assert_eq!(
-        shipped("RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT"),
-        Some("/mnt/nvme/ratatoskr/blobs/ratatoskr-threads"),
-        "durable raw evidence lives on NVMe, not on the boot device"
-    );
     let role_file = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/postgres/role.sql"),
     )
@@ -532,15 +519,13 @@ fn the_shipped_example_loads() {
         uuid::Uuid::now_v7()
     ));
     let seed = scratch.join("threads.nkey");
-    let raw_root = scratch.join("raw");
-    std::fs::create_dir_all(&raw_root).expect("a scratch directory");
+    std::fs::create_dir_all(&scratch).expect("a scratch directory");
     std::fs::write(&seed, "SUA-placeholder-not-a-real-seed\n").expect("a scratch seed file");
     let substituted: Vec<(String, String)> = entries
         .iter()
         .map(|(key, value)| {
             let value = match key.as_str() {
                 "RATATOSKR__BUS__NKEY_SEED_PATH" => seed.display().to_string(),
-                "RATATOSKR__PUBLIC_RESOLUTION__RAW_OBJECT_ROOT" => raw_root.display().to_string(),
                 _ => value.clone(),
             };
             (key.clone(), value)
@@ -561,15 +546,4 @@ fn the_shipped_example_loads() {
         config.storage.database_url.is_some(),
         "the database is configured"
     );
-    assert_eq!(
-        config.public_resolution.oembed_endpoint,
-        "https://graph.threads.com/oembed"
-    );
-    assert_eq!(
-        config.public_resolution.raw_object_root.as_deref(),
-        Some(raw_root.as_path())
-    );
-    assert_eq!(config.public_resolution.max_attempts, 5);
-    assert_eq!(config.public_resolution.batch_size, 8);
-    assert_eq!(config.public_resolution.poll_interval_ms, 2_000);
 }

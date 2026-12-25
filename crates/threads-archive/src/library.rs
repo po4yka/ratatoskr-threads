@@ -61,11 +61,11 @@ pub struct Acquisition {
     pub data_export_id: Option<Uuid>,
 }
 
-/// The newest observation of the post at Threads through a capture of the owner.
+/// Whether the browser of the owner showed the post at Threads. This service never asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Availability {
-    /// `available`, the kind of an unavailable state, or `unknown` without an observation.
-    pub state: String,
+    /// `available` when a capture brought the text, else `unknown`.
+    pub state: &'static str,
     /// When it was observed.
     pub observed_at: Option<WireTimestamp>,
 }
@@ -174,15 +174,58 @@ pub(crate) use from_row;
 #[derive(Debug)]
 pub(crate) struct OwnerEvidence {
     pub(crate) source_id: Uuid,
+    /// When the newest data export that named the post was received.
+    pub(crate) exported_at: Option<DateTime<Utc>>,
     pub(crate) export_text: Option<String>,
     pub(crate) relations: Json<Vec<PostRelation>>,
+    /// The newest text that a browser of the owner showed, and its time.
+    pub(crate) shown_text: Option<String>,
+    pub(crate) shown_at: Option<DateTime<Utc>>,
+    /// The method and the time of the newest capture.
+    pub(crate) saved_method: Option<String>,
+    pub(crate) saved_at: Option<DateTime<Utc>>,
 }
 
 from_row!(OwnerEvidence {
     source_id,
+    exported_at,
     export_text,
-    relations
+    relations,
+    shown_text,
+    shown_at,
+    saved_method,
+    saved_at
 });
+
+/// The shared record of the captured post at `permalink`. A new one says only that somebody saved
+/// the post: no text, no state, and never whose browser showed what.
+pub(crate) async fn ensure_post(
+    connection: &mut PgConnection,
+    permalink: &str,
+    acquisition_method: &str,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query(
+        "insert into threads_archive.posts \
+         (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, \
+          upstream_status) \
+         values ($1, split_part($2, '/', 6), $2, 'post', $3, 'explicit_user_capture', 'unknown') \
+         on conflict do nothing",
+    )
+    .bind(Uuid::now_v7())
+    .bind(permalink)
+    .bind(acquisition_method)
+    .execute(&mut *connection)
+    .await?;
+    // An author can take a new handle, so the code of the post decides, not the whole address.
+    sqlx::query_scalar(
+        "select post_id from threads_archive.posts \
+         where provider_post_id = split_part($1, '/', 6) or permalink = $1 \
+         order by provider_post_id = split_part($1, '/', 6) desc limit 1",
+    )
+    .bind(permalink)
+    .fetch_one(connection)
+    .await
+}
 
 /// Adds a new capture to the posts of its owner. A post that is already there keeps its place.
 pub(crate) async fn insert_captured(
@@ -221,17 +264,19 @@ pub(crate) async fn insert_imported(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "insert into threads_archive.library_posts as known \
-         (source_id, user_ref, provider_post_id, permalink, collected_at, data_export_id, export_text) \
-         select $1, user_ref, $2, $3, started_at, run_id, nullif($4, '') \
+         (source_id, user_ref, provider_post_id, permalink, collected_at, data_export_id, export_text, \
+          exported_at) \
+         select $1, user_ref, $2, $3, started_at, run_id, $4, started_at \
          from threads_archive.export_runs where run_id = $5 \
          on conflict (user_ref, provider_post_id) do update set \
          data_export_id = coalesce(known.data_export_id, excluded.data_export_id), \
-         export_text = coalesce(excluded.export_text, known.export_text)",
+         export_text = coalesce(excluded.export_text, known.export_text), \
+         exported_at = greatest(excluded.exported_at, known.exported_at)",
     )
     .bind(source_identity(owner, &post.permalink))
     .bind(&post.provider_post_id)
     .bind(&post.permalink)
-    .bind(&post.text)
+    .bind(post.text.as_deref().filter(|text| !text.trim().is_empty()))
     .bind(run_id)
     .execute(&mut *connection)
     .await?;
@@ -261,15 +306,30 @@ pub(crate) async fn add_relations(
     Ok(())
 }
 
-/// Reads what the evidence of `owner` says about a post, with the relations in one fixed order.
+/// Reads what the evidence of `owner` says about a post, with the relations in one fixed order. The
+/// lock on the row makes two publications of one post follow each other.
 pub(crate) async fn owner_evidence(
     connection: &mut PgConnection,
     owner: Uuid,
     provider_post_id: &str,
 ) -> Result<Option<OwnerEvidence>, sqlx::Error> {
     let evidence: Option<OwnerEvidence> = sqlx::query_as(
-        "select source_id, export_text, relations from threads_archive.library_posts \
-         where user_ref = $1 and provider_post_id = $2",
+        "select p.source_id, p.exported_at, p.export_text, p.relations, \
+                shown.post_text as shown_text, shown.captured_at as shown_at, \
+                saved.acquisition_method as saved_method, saved.captured_at as saved_at \
+         from threads_archive.library_posts p \
+         left join lateral ( \
+           select post_text, captured_at from threads_archive.captures \
+           where user_ref = p.user_ref \
+             and split_part(canonical_url, '/', 6) = p.provider_post_id \
+             and post_text is not null \
+           order by captured_at desc, capture_id desc limit 1) shown on true \
+         left join lateral ( \
+           select acquisition_method, captured_at from threads_archive.captures \
+           where user_ref = p.user_ref \
+             and split_part(canonical_url, '/', 6) = p.provider_post_id \
+           order by captured_at desc, capture_id desc limit 1) saved on true \
+         where p.user_ref = $1 and p.provider_post_id = $2 for update of p",
     )
     .bind(owner)
     .bind(provider_post_id)
@@ -359,8 +419,7 @@ struct PostRow {
     method: String,
     saved_authority: String,
     text: Option<String>,
-    state: Option<String>,
-    observed_at: Option<DateTime<Utc>>,
+    shown_at: Option<DateTime<Utc>>,
 }
 
 from_row!(PostRow {
@@ -372,8 +431,7 @@ from_row!(PostRow {
     method,
     saved_authority,
     text,
-    state,
-    observed_at
+    shown_at
 });
 
 struct ExportRow {
@@ -405,7 +463,7 @@ macro_rules! post_query {
                     coalesce(c.acquisition_method, 'data_export') as method,
                     coalesce(c.saved_authority, 'export_observation') as saved_authority, ",
             $text,
-            " as text, o.state, o.observed_at
+            " as text, shown.captured_at as shown_at
              from threads_archive.library_posts p
              left join lateral (
                  select acquisition_method, saved_authority
@@ -414,21 +472,12 @@ macro_rules! post_query {
                    and split_part(canonical_url, '/', 6) = p.provider_post_id
                  order by captured_at desc, capture_id desc limit 1) c on true
              left join lateral (
-                 select seen.state, seen.observed_at
-                 from threads_archive.captures own
-                 cross join lateral (
-                     (select 'available' as state, observed_at
-                      from threads_archive.capture_resolutions
-                      where capture_id = own.capture_id and outcome = 'resolved'
-                      order by observed_at desc limit 1)
-                     union all
-                     (select availability, observed_at
-                      from threads_archive.tombstones
-                      where capture_id = own.capture_id
-                      order by observed_at desc limit 1)) seen
-                 where own.user_ref = p.user_ref
-                   and split_part(own.canonical_url, '/', 6) = p.provider_post_id
-                 order by seen.observed_at desc limit 1) o on true ",
+                 select post_text, captured_at
+                 from threads_archive.captures
+                 where user_ref = p.user_ref
+                   and split_part(canonical_url, '/', 6) = p.provider_post_id
+                   and post_text is not null
+                 order by captured_at desc, capture_id desc limit 1) shown on true ",
             $rest
         )
     };
@@ -448,7 +497,7 @@ macro_rules! export_query {
 /// One page of posts: owner, instant and identifier of the last key, row limit, excerpt length.
 /// The coalesced bounds keep the row comparison an index condition on the first page too.
 pub const POSTS_PAGE_QUERY: &str = post_query!(
-    "left(p.export_text, $5)",
+    "left(coalesce(p.export_text, shown.post_text), $5)",
     "where p.user_ref = $1
        and (p.collected_at, p.source_id)
            < (coalesce($2, 'infinity'::timestamptz),
@@ -503,7 +552,7 @@ impl Database {
         source_id: Uuid,
     ) -> Result<Option<Post>, PersistenceError> {
         let row: Option<PostRow> = sqlx::query_as(post_query!(
-            "p.export_text",
+            "coalesce(p.export_text, shown.post_text)",
             "where p.source_id = $1 and p.user_ref = $2"
         ))
         .bind(source_id)
@@ -615,8 +664,11 @@ impl PostRow {
                 data_export_id: self.data_export_id,
             },
             availability: Availability {
-                state: self.state.unwrap_or_else(|| "unknown".to_owned()),
-                observed_at: self.observed_at.map(wire).transpose()?,
+                state: match self.shown_at {
+                    Some(_) => "available",
+                    None => "unknown",
+                },
+                observed_at: self.shown_at.map(wire).transpose()?,
             },
         };
         Ok((facts, self.text, self.relations.0))

@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::database::{Database, PersistenceError};
 use crate::library::{self, PostRelation};
-use crate::public_resolution::{PublicResolutionError, RawObjectStore};
-use crate::publishing;
+use crate::publishing::{self, Cause};
+use crate::raw_objects::{RawObjectError, RawObjectStore};
 
 const SUPPORTED_EXPORT_VERSION: &str = "threads-export-v1";
 const PARSER_VERSION: &str = "threads-export-v1-parser-1";
@@ -227,9 +227,15 @@ impl DataExportStore {
             )
             .await
             .map_err(PersistenceError::Query)?;
-            publishing::append_export_fact(&mut transaction, receipt.user_ref, post_id)
-                .await
-                .map_err(|error| publish_error(&error))?;
+            publishing::publish(
+                &mut transaction,
+                receipt.user_ref,
+                post_id,
+                Cause::Post,
+                None,
+            )
+            .await
+            .map_err(|error| publish_error(&error))?;
             records_processed = records_processed
                 .checked_add(1)
                 .ok_or_else(record_count_error)?;
@@ -282,7 +288,7 @@ impl DataExportStore {
     async fn persist_receipt(
         &self,
         user_ref: Uuid,
-        raw: crate::public_resolution::StoredRaw,
+        raw: crate::raw_objects::StoredRaw,
     ) -> Result<ReceiptOutcome, ExportError> {
         let mut transaction = self.pool.begin().await.map_err(PersistenceError::Query)?;
         let run_id = Uuid::now_v7();
@@ -324,7 +330,7 @@ impl DataExportStore {
 
 async fn insert_archive_raw(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    raw: &crate::public_resolution::StoredRaw,
+    raw: &crate::raw_objects::StoredRaw,
 ) -> Result<(), ExportError> {
     sqlx::query(
         "insert into threads_archive.raw_objects \
@@ -469,6 +475,8 @@ async fn load_archive_raw_object(
     .ok_or_else(|| ExportError::Persistence(PersistenceError::Query(sqlx::Error::RowNotFound)))
 }
 
+/// Records that an export named the post. The text goes to the list of its owner only, because the
+/// row is shared, and a row that is already there keeps what it says.
 async fn record_export_post(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     post: &ExportPost,
@@ -476,17 +484,14 @@ async fn record_export_post(
 ) -> Result<Uuid, ExportError> {
     let post_id: Uuid = sqlx::query_scalar(
         "insert into threads_archive.posts \
-         (post_id, provider_post_id, permalink, post_kind, text_content, acquisition_method, saved_authority, upstream_status) \
-         values ($1, $2, $3, 'post', $4, 'data_export', 'export_observation', 'active') \
-         on conflict (provider_post_id) do update set permalink = excluded.permalink, \
-         text_content = excluded.text_content, acquisition_method = excluded.acquisition_method, \
-         saved_authority = excluded.saved_authority, upstream_status = excluded.upstream_status, \
-         updated_at = now() returning post_id",
+         (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
+         values ($1, $2, $3, 'post', 'data_export', 'export_observation', 'unknown') \
+         on conflict (provider_post_id) do update \
+         set provider_post_id = excluded.provider_post_id returning post_id",
     )
     .bind(Uuid::now_v7())
     .bind(&post.provider_post_id)
     .bind(&post.permalink)
-    .bind(&post.text)
     .fetch_one(&mut **transaction)
     .await
     .map_err(PersistenceError::Query)?;
@@ -761,7 +766,7 @@ fn split_capture_identities(capture_identities: Vec<Option<String>>) -> (BTreeSe
 pub enum ExportError {
     /// Immutable service-owned raw evidence storage failed.
     #[error("raw Data Export evidence storage failed")]
-    RawStorage(#[source] PublicResolutionError),
+    RawStorage(#[source] RawObjectError),
     /// A Data Export persistence query failed.
     #[error(transparent)]
     Persistence(#[from] PersistenceError),

@@ -5,47 +5,55 @@ result links back to the exact version that Knowledge analysed.
 
 ## Captured and updated facts
 
-- The first preserved version of a post for an owner appends one `social.source.captured.v1`. Each later
-  change of the published state appends one `social.source.updated.v1`. An unchanged digest appends nothing.
-- Planned: publish a change back to an earlier version. The schema stores a digest once for each source, so
-  today that transaction fails and stores nothing.
-- A fact comes from a resolved explicit capture, an official own-account observation or a completed Data
-  Export observation. A capture that ended without preserved content publishes no source fact.
-- The snapshot is the published social contract with platform `threads`: stable source and provider
-  identity, canonical permalink, acquisition method, saved authority, capture and publication times where
-  known, relations, the raw-evidence reference where retained, content digest and upstream availability.
-- A post without a text gives a snapshot without `text`. Its completeness is `partial`, with the warning
-  `social.source.text_not_available`. This is every post that only public resolution describes, so a consumer
-  gets a saved link and nothing to analyse. A snapshot with a text is `complete`.
-- A capture by link never replaces a text that a Data Export of the owner gave. The post row keeps it, and the
-  fact of the capture carries it with the provenance of the capture.
+- The first published version of a post for an owner is one `social.source.captured.v1`. Each later fact about
+  it is a `social.source.updated.v1`.
+- A capture, an official own-account observation and a completed Data Export observation of the owner publish.
+- When an operation waits and a text is known, a fact is always published, also when nothing changed: Knowledge
+  ends the operation with the analysis that exists. Otherwise an unchanged state publishes nothing.
+- A state is unchanged when the last fact says the same about the post. The capture time and the raw reference
+  do not count.
+- A post can go back to an earlier text. The digest of a revision is stored once for each source, and the
+  newest use of it counts as the current revision.
 - Each fact, a removal included, has a new `event_id`: a UUIDv7 made when the fact is recorded. It never
   comes from `captured_at` or from the command, because Knowledge orders a removal against a capture by the
   time in it.
-- No fact carries `operation_id`, because this service ends each operation itself. See
-  [capture resolution](capture-resolution.md#outcomes).
-- The archive shares its post records between owners. The text and the relations of a fact come from the
-  captures and Data Exports of its owner, or from the official API for a post of the owner's own account. An
-  export archive is evidence only for the owner who supplied it. What another owner imported or connected
-  never reaches the fact.
-- The provenance follows the holding, and no fact claims native Saved-list membership. One gap exists: see
-  [`data-export-import`](data-export-import.md#parsing) for a post that already has another holding.
+- A fact with a waiting operation carries `operation_id` and has the command as its cause. Every other fact has
+  none, because [the service ends that operation itself](explicit-capture-intake.md#answer-to-a-command).
+
+## The snapshot
+
+The snapshot is the published social contract with platform `threads`. It is computed from the evidence of the
+owner alone: their captures, their Data Exports, and the official API for a post of their own account. The post
+record is shared between owners, so nothing of it is evidence. What another owner captured, imported or
+connected never reaches the fact.
+
+| Text | Wins when |
+|---|---|
+| Official API | the post belongs to the connected account of the owner |
+| Data Export | there is no text of the official API |
+| Browser | there is no text of the provider. The newest `captured_at` wins, and an older one is history |
+
+- A capture without a text never removes a known text. The snapshot then has the known text.
+- Knowledge takes the version with the later `captured_at` as the current one. A snapshot whose text comes from
+  the provider therefore has a time that is not before the newest text of the browser.
+- A snapshot with a text is `complete`. One without a text is `partial`, with the warning
+  `social.source.text_not_available`, and gives a consumer a saved link and nothing to analyse.
+- The content digest covers the text and the relations. A change of the provenance alone gives the same digest,
+  so Knowledge makes no second analysis for it.
+- `raw_blob` names the answer of the official API or the export archive of the owner. A capture has none.
+- `upstream_availability` is `available` when the evidence shows the post: a text of the browser, the official
+  API or an export. It is `unavailable` for a link without a text. That means that nobody has shown the post, not
+  that it is gone: nobody asks Threads. No fact says `deleted_upstream`.
+- The provenance follows the text or, without one, the holding. No fact claims native Saved-list membership.
 
 | Holding | Acquisition method | Saved authority |
 |---|---|---|
+| Official observation | `official_api` | `authoritative_platform_state` |
+| Data Export | `data_export` | `export_observation` |
 | Explicit capture | the method of the capture | `explicit_user_capture` |
-| Official observation only | `official_api` | `authoritative_platform_state` |
-| Data Export only | `data_export` | `export_observation` |
 
 - The published contract has no value for `telegram_capture`. A capture with that method fails at
   publication; the service never relabels it.
-
-## Upstream deletion
-
-When a tombstone shows that a published post was deleted upstream, the service appends
-`social.source.updated.v1` with `upstream_availability = deleted_upstream`. The snapshot keeps the
-text, if the post has one, the provenance and the raw reference. The service never sends `social.source.removed.v1` for a
-provider observation, because that event means a removal from the local library.
 
 ## Local removal
 
@@ -57,8 +65,11 @@ provider observation, because that event means a removal from the local library.
   to delete or tombstone the derived analyses, embeddings and index entries
   (`docs/specs/social-analysis-intake.md` of `ratatoskr-workspace`).
 - While another capture, an official connection or a Data Export of the owner still holds the source, no removal is sent.
-- After a removal, a late Knowledge completion or a queued re-resolution never brings the source or a link
-  back. Only a new explicit, authorized acquisition creates a live source.
+- After a removal, a late Knowledge completion never brings the source or a link back. Only a new explicit,
+  authorized acquisition creates a live source.
+- One removal does not end the source: the deletion of one capture whose text is published, while the post
+  stays, sends the removal and then a new `social.source.captured.v1` without that text. See
+  [`privacy-deletion`](privacy-deletion.md#capture).
 - Planned: expiry under a retention policy sends the same fact with the reason `retention_policy`.
 
 ## Knowledge completion

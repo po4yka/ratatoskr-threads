@@ -26,7 +26,6 @@ async fn deletion_classifies_every_owned_data_class() {
         .collect::<BTreeSet<_>>();
     authoritative.extend([
         "blob:raw_object".to_owned(),
-        "blob:provider_media".to_owned(),
         "blob:export_archive".to_owned(),
     ]);
 
@@ -87,12 +86,15 @@ async fn cross_owner_or_unknown_target_refuses_without_any_mutation() {
     let owner = uuid::Uuid::now_v7();
     let capture_id = uuid::Uuid::now_v7();
     sqlx::query(
-        "insert into threads_archive.captures \
-         (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
-          saved_authority, client_source, status, captured_at) \
-         values ($1, $2, 'privacy-target', 'https://www.threads.net/@safe/post/one', \
-          'https://threads.net/@safe/post/one', 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', 'accepted', now())",
+        "with post as (insert into threads_archive.posts \
+           (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, \
+            upstream_status) values (gen_random_uuid(), 'one', 'https://www.threads.net/@safe/post/one', 'post', \
+            'share_extension', 'explicit_user_capture', 'unknown') returning post_id) \
+         insert into threads_archive.captures \
+         (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
+          acquisition_method, saved_authority, client_source, captured_at) \
+         select $1, $2, post_id, 'privacy-target', 'https://www.threads.net/@safe/post/one', 'https://threads.net/@safe/post/one', 'share_extension', 'explicit_user_capture', \
+          'ios_share_extension', now() from post",
     )
     .bind(capture_id)
     .bind(owner)
@@ -148,12 +150,15 @@ async fn preview_matches_apply_counts_and_leaves_durable_state_unchanged() {
     let owner = uuid::Uuid::now_v7();
     let capture_id = uuid::Uuid::now_v7();
     sqlx::query(
-        "insert into threads_archive.captures \
-         (capture_id, user_ref, idempotency_key, canonical_url, original_url, acquisition_method, \
-          saved_authority, client_source, status, captured_at) \
-         values ($1, $2, 'preview-target', 'https://www.threads.net/@safe/post/preview', \
-          'https://threads.net/@safe/post/preview', 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', 'accepted', now())",
+        "with post as (insert into threads_archive.posts \
+           (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, \
+            upstream_status) values (gen_random_uuid(), 'preview', 'https://www.threads.net/@safe/post/preview', 'post', \
+            'share_extension', 'explicit_user_capture', 'unknown') returning post_id) \
+         insert into threads_archive.captures \
+         (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
+          acquisition_method, saved_authority, client_source, captured_at) \
+         select $1, $2, post_id, 'preview-target', 'https://www.threads.net/@safe/post/preview', 'https://threads.net/@safe/post/preview', 'share_extension', 'explicit_user_capture', \
+          'ios_share_extension', now() from post",
     )
     .bind(capture_id)
     .bind(owner)
@@ -222,8 +227,8 @@ async fn deleting_one_duplicate_capture_preserves_the_shared_source_and_emits_no
     sqlx::query(
         "insert into threads_archive.posts \
          (post_id, provider_post_id, permalink, post_kind, acquisition_method, saved_authority, upstream_status) \
-         values ($1, 'shared-provider-post', 'https://www.threads.net/@safe/post/shared', 'post', \
-          'public_resolution', 'explicit_user_capture', 'active')",
+         values ($1, 'shared', 'https://www.threads.net/@safe/post/shared', 'post', \
+          'share_extension', 'explicit_user_capture', 'active')",
     )
     .bind(post_id)
     .execute(pool)
@@ -234,7 +239,7 @@ async fn deleting_one_duplicate_capture_preserves_the_shared_source_and_emits_no
     sqlx::query(
         "insert into threads_archive.raw_objects \
          (raw_object_id, object_kind, blob_ref, content_hash, byte_size, media_type, observed_at) \
-         values ($1, 'oembed_response', 'threads-archive/raw/sha256/shared-raw', $2, 7, \
+         values ($1, 'api_response', 'threads-archive/raw/sha256/shared-raw', $2, 7, \
           'application/json', now())",
     )
     .bind(raw_id)
@@ -253,19 +258,6 @@ async fn deleting_one_duplicate_capture_preserves_the_shared_source_and_emits_no
     .execute(pool)
     .await
     .expect("revision stores");
-    sqlx::query(
-        "insert into threads_archive.media \
-         (media_id, post_id, media_kind, blob_ref, content_hash, byte_size, media_state, \
-          retention_class, observed_at) values ($1, $2, 'image', \
-          'threads-archive/raw/sha256/shared-media', $3, 7, 'bytes_archived', \
-          'explicit_archive', now())",
-    )
-    .bind(uuid::Uuid::now_v7())
-    .bind(post_id)
-    .bind(&digest)
-    .execute(pool)
-    .await
-    .expect("media stores");
     let first_capture = uuid::Uuid::now_v7();
     let second_capture = uuid::Uuid::now_v7();
     for (capture_id, key) in [
@@ -275,10 +267,10 @@ async fn deleting_one_duplicate_capture_preserves_the_shared_source_and_emits_no
         sqlx::query(
             "insert into threads_archive.captures \
              (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-              acquisition_method, saved_authority, client_source, status, captured_at) \
+              acquisition_method, saved_authority, client_source, captured_at) \
              values ($1, $2, $3, $4, 'https://www.threads.net/@safe/post/shared', \
               'https://threads.net/@safe/post/shared', 'share_extension', 'explicit_user_capture', \
-              'ios_share_extension', 'resolved', now())",
+              'ios_share_extension', now())",
         )
         .bind(capture_id)
         .bind(owner)
@@ -292,12 +284,11 @@ async fn deleting_one_duplicate_capture_preserves_the_shared_source_and_emits_no
     insert_social_source(pool, social_source_id, owner, post_id, first_capture)
         .await
         .expect("source projection stores");
-    let before: (i64, i64, i64, i64, i64) = sqlx::query_as(
+    let before: (i64, i64, i64, i64) = sqlx::query_as(
         "select \
            (select count(*) from threads_archive.posts), \
            (select count(*) from threads_archive.post_revisions), \
            (select count(*) from threads_archive.raw_objects), \
-           (select count(*) from threads_archive.media), \
            (select count(*) from threads_archive.social_sources)",
     )
     .fetch_one(pool)
@@ -346,7 +337,7 @@ async fn assert_duplicate_capture_retained(
     first_capture: uuid::Uuid,
     second_capture: uuid::Uuid,
     social_source_id: uuid::Uuid,
-    before: (i64, i64, i64, i64, i64),
+    before: (i64, i64, i64, i64),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let applied = DeletionStore::new(&test.database)
         .apply(DeletionRequest {
@@ -355,12 +346,11 @@ async fn assert_duplicate_capture_retained(
             target: DeletionTarget::Capture(first_capture),
         })
         .await?;
-    let after: (i64, i64, i64, i64, i64) = sqlx::query_as(
+    let after: (i64, i64, i64, i64) = sqlx::query_as(
         "select \
            (select count(*) from threads_archive.posts), \
            (select count(*) from threads_archive.post_revisions), \
            (select count(*) from threads_archive.raw_objects), \
-           (select count(*) from threads_archive.media), \
            (select count(*) from threads_archive.social_sources)",
     )
     .fetch_one(test.database.pool())
@@ -409,10 +399,10 @@ async fn deleting_the_final_capture_commits_content_free_audit_and_one_typed_rem
     let post_id = uuid::Uuid::now_v7();
     sqlx::query(
         "insert into threads_archive.posts \
-         (post_id, provider_post_id, permalink, post_kind, text_content, acquisition_method, \
-          saved_authority, upstream_status) values ($1, 'final-provider-post', \
-          'https://www.threads.net/@private/post/final', 'post', 'PRIVATE BODY SENTINEL', \
-          'public_resolution', 'explicit_user_capture', 'active')",
+         (post_id, provider_post_id, permalink, post_kind, acquisition_method, \
+          saved_authority, upstream_status) values ($1, 'final', \
+          'https://www.threads.net/@private/post/final', 'post', \
+          'share_extension', 'explicit_user_capture', 'active')",
     )
     .bind(post_id)
     .execute(pool)
@@ -422,10 +412,10 @@ async fn deleting_the_final_capture_commits_content_free_audit_and_one_typed_rem
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, status, note, captured_at) \
+          acquisition_method, saved_authority, client_source, note, captured_at) \
          values ($1, $2, $3, 'final-capture', 'https://www.threads.net/@private/post/final', \
           'https://threads.net/@private/post/final?PRIVATE_URL_SENTINEL', 'share_extension', \
-          'explicit_user_capture', 'ios_share_extension', 'resolved', 'PRIVATE NOTE SENTINEL', now())",
+          'explicit_user_capture', 'ios_share_extension', 'PRIVATE NOTE SENTINEL', now())",
     )
     .bind(capture_id)
     .bind(owner)
@@ -520,11 +510,11 @@ async fn connection_deletion_erases_credentials_but_preserves_an_independent_exp
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, status, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at) \
          values ($1, $2, $3, 'independent-capture', \
           'https://www.threads.net/@safe/post/account-shared', \
           'https://threads.net/@safe/post/account-shared', 'share_extension', \
-          'explicit_user_capture', 'ios_share_extension', 'resolved', now())",
+          'explicit_user_capture', 'ios_share_extension', now())",
     )
     .bind(capture_id)
     .bind(owner)

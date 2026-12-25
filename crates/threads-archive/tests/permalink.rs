@@ -304,9 +304,9 @@ fn the_t_short_form_is_refused_as_unsupported_at_intake() {
     assert_eq!(error, PermalinkError::ShortFormUnsupported);
     let message = error.to_string();
     assert!(
-        message.contains("unsupported at intake") && message.contains("public-resolution"),
+        message.contains("unsupported at intake") && message.contains("request to Threads"),
         "the short-form refusal must state that resolution belongs to the \
-         public-resolution lane: {message}"
+         missing request to Threads: {message}"
     );
 }
 

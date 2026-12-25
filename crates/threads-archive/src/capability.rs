@@ -18,7 +18,8 @@ pub enum AcquisitionMode {
     /// The user pushed a Threads URL into Ratatoskr through a share target,
     /// the browser extension, or Telegram.
     ExplicitCapture,
-    /// Content was resolved through the supported public metadata surface.
+    /// Content was resolved through the public metadata surface. The contract has the value; no lane
+    /// of this service produces it.
     PublicResolution,
     /// The connected user's own posts and replies were read through the
     /// official authenticated API.
@@ -51,14 +52,12 @@ impl AcquisitionMode {
             Self::LegacyImport => SavedAuthority::LegacyObservation,
         };
         let status = match self {
-            // Explicit capture landed with implementation plan item 3 and public resolution
-            // and relation normalization landed with item 4; event publication is item 5, OAuth
-            // discovery item 6, own-post sync item 7, Data Export import item 8.
             // Legacy migration has no dedicated item yet and stays `Planned`.
-            Self::ExplicitCapture
-            | Self::PublicResolution
-            | Self::OwnAccountSync
-            | Self::DataExport => SupportStatus::Supported,
+            Self::ExplicitCapture | Self::OwnAccountSync | Self::DataExport => {
+                SupportStatus::Supported
+            }
+            // The owner decided on 2026-12-25 that a capture causes no request to the provider.
+            Self::PublicResolution => SupportStatus::NotSupported,
             Self::LegacyImport => SupportStatus::Planned,
         };
         ModeCapability {
@@ -81,7 +80,7 @@ pub enum SupportStatus {
     Supported,
     /// Planned by an open implementation item; not exercisable yet.
     Planned,
-    /// No supported provider surface exists; the service will not pretend.
+    /// No supported provider surface exists, or the service deliberately does not use it.
     NotSupported,
 }
 
@@ -195,8 +194,8 @@ mod tests {
 /// What Threads last reported about a source's existence or accessibility.
 ///
 /// Kept strictly apart from [`PreservationState`]: this vocabulary records the
-/// provider's side only, mirrored value for value from the schema CHECK shared
-/// by `posts.upstream_status` and `tombstones.availability`.
+/// provider's side only, mirrored value for value from the schema CHECK of
+/// `posts.upstream_status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpstreamAvailability {
     /// The source resolved normally when last observed.
@@ -224,8 +223,8 @@ impl UpstreamAvailability {
         UpstreamAvailability::Unknown,
     ];
 
-    /// The `snake_case` wire value stored in `posts.upstream_status` and
-    /// `tombstones.availability`, equal to the schema CHECK value for value.
+    /// The `snake_case` wire value stored in `posts.upstream_status`, equal to the schema CHECK
+    /// value for value.
     #[must_use]
     pub const fn wire_value(self) -> &'static str {
         match self {
