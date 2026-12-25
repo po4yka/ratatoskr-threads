@@ -77,11 +77,26 @@ impl Archive {
         offset_seconds: i64,
         text: Option<&str>,
     ) -> Uuid {
+        let clock = at(offset_seconds);
+        self.capture_by(owner, code, offset_seconds, clock, text)
+            .await
+    }
+
+    /// Delivers a command that Platform issued at `offset_seconds`, from a browser whose clock says
+    /// `clock`.
+    async fn capture_by(
+        &self,
+        owner: Uuid,
+        code: &str,
+        offset_seconds: i64,
+        clock: DateTime<Utc>,
+        text: Option<&str>,
+    ) -> Uuid {
         let operation = Uuid::now_v7();
         let mut command = json!({
             "command_id": Uuid::now_v7(),
             "command_type": "social.capture.requested.v1",
-            "issued_at": "2026-08-17T06:30:00Z",
+            "issued_at": at(offset_seconds).to_rfc3339_opts(SecondsFormat::Secs, true),
             "producer": "ratatoskr-platform",
             "aggregate_id": format!("operation:{operation}"),
             "correlation_id": format!("operation:{operation}"),
@@ -92,7 +107,7 @@ impl Archive {
                 "idempotency_key": {
                     "algorithm": "sha256", "hex": operation.simple().to_string().repeat(2)},
                 "original_permalink": link(code),
-                "captured_at": at(offset_seconds).to_rfc3339_opts(SecondsFormat::Secs, true),
+                "captured_at": clock.to_rfc3339_opts(SecondsFormat::Secs, true),
                 "provider": "threads",
                 "acquisition": "browser_extension",
                 "saved_authority": "explicit_user_capture",
@@ -341,6 +356,26 @@ async fn posts_come_newest_first_with_their_own_provenance() {
     for forbidden in ["blob", "sha256"] {
         assert!(!page.to_string().contains(forbidden), "{forbidden}: {page}");
     }
+    archive.drop().await;
+}
+
+#[tokio::test]
+async fn a_browser_clock_that_runs_ahead_does_not_hold_the_top_of_the_list() {
+    let archive = Archive::new().await;
+    let database = archive.database();
+    archive
+        .capture_by(OWNER, "Ahead1", 0, at(86_400), Some("words"))
+        .await;
+    archive.capture(OWNER, "Later1", 60).await;
+
+    let (_, page) = get_as(database, OWNER, "/posts").await;
+    assert_eq!(page["items"][0]["permalink"], link("Later1"), "{page}");
+    let ahead = &page["items"][1];
+    assert_eq!(ahead["collected_at"], "2026-08-17T06:30:00Z");
+    assert_eq!(
+        ahead["availability"]["observed_at"], "2026-08-18T06:30:00Z",
+        "the time of the device stays as evidence"
+    );
     archive.drop().await;
 }
 

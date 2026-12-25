@@ -171,8 +171,8 @@ async fn store(
     let inserted: Option<(Uuid, Uuid)> = sqlx::query_as(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, post_text, captured_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, 'explicit_user_capture', $8, $9, $10) \
+          acquisition_method, saved_authority, client_source, post_text, captured_at, accepted_at) \
+         values ($1, $2, $3, $4, $5, $6, $7, 'explicit_user_capture', $8, $9, $10, $11) \
          on conflict (user_ref, idempotency_key) do nothing returning capture_id, post_id",
     )
     .bind(Uuid::now_v7())
@@ -185,6 +185,7 @@ async fn store(
     .bind(client_source.wire_value())
     .bind(command.text())
     .bind(command.captured_at())
+    .bind(command.issued_at())
     .fetch_optional(&mut *connection)
     .await?;
     if let Some((capture_id, post_id)) = inserted {

@@ -28,6 +28,8 @@ and identities below, whatever the calling code does.
 ## Captures
 
 - Every capture names its post.
+- `captured_at` is the time that the device stated. `accepted_at` is the time at which Platform accepted the capture, and
+  the only one that orders captures.
 - `post_text` holds the text that the browser of the owner showed. Only a `browser_extension` capture can have
   one.
 

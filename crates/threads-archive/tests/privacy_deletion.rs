@@ -92,9 +92,9 @@ async fn cross_owner_or_unknown_target_refuses_without_any_mutation() {
             'share_extension', 'explicit_user_capture', 'unknown') returning post_id) \
          insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at, accepted_at) \
          select $1, $2, post_id, 'privacy-target', 'https://www.threads.net/@safe/post/one', 'https://threads.net/@safe/post/one', 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', now() from post",
+          'ios_share_extension', now(), now() from post",
     )
     .bind(capture_id)
     .bind(owner)
@@ -156,9 +156,9 @@ async fn preview_matches_apply_counts_and_leaves_durable_state_unchanged() {
             'share_extension', 'explicit_user_capture', 'unknown') returning post_id) \
          insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at, accepted_at) \
          select $1, $2, post_id, 'preview-target', 'https://www.threads.net/@safe/post/preview', 'https://threads.net/@safe/post/preview', 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', now() from post",
+          'ios_share_extension', now(), now() from post",
     )
     .bind(capture_id)
     .bind(owner)
@@ -267,10 +267,10 @@ async fn deleting_one_duplicate_capture_preserves_the_shared_source_and_emits_no
         sqlx::query(
             "insert into threads_archive.captures \
              (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-              acquisition_method, saved_authority, client_source, captured_at) \
+              acquisition_method, saved_authority, client_source, captured_at, accepted_at) \
              values ($1, $2, $3, $4, 'https://www.threads.net/@safe/post/shared', \
               'https://threads.net/@safe/post/shared', 'share_extension', 'explicit_user_capture', \
-              'ios_share_extension', now())",
+              'ios_share_extension', now(), now())",
         )
         .bind(capture_id)
         .bind(owner)
@@ -412,10 +412,10 @@ async fn deleting_the_final_capture_commits_content_free_audit_and_one_typed_rem
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, note, captured_at) \
+          acquisition_method, saved_authority, client_source, note, captured_at, accepted_at) \
          values ($1, $2, $3, 'final-capture', 'https://www.threads.net/@private/post/final', \
           'https://threads.net/@private/post/final?PRIVATE_URL_SENTINEL', 'share_extension', \
-          'explicit_user_capture', 'ios_share_extension', 'PRIVATE NOTE SENTINEL', now())",
+          'explicit_user_capture', 'ios_share_extension', 'PRIVATE NOTE SENTINEL', now(), now())",
     )
     .bind(capture_id)
     .bind(owner)
@@ -510,11 +510,11 @@ async fn connection_deletion_erases_credentials_but_preserves_an_independent_exp
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at, accepted_at) \
          values ($1, $2, $3, 'independent-capture', \
           'https://www.threads.net/@safe/post/account-shared', \
           'https://threads.net/@safe/post/account-shared', 'share_extension', \
-          'explicit_user_capture', 'ios_share_extension', now())",
+          'explicit_user_capture', 'ios_share_extension', now(), now())",
     )
     .bind(capture_id)
     .bind(owner)

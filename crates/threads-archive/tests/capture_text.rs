@@ -10,7 +10,7 @@
 mod common;
 
 use ratatoskr_event_envelope::{CommandEnvelope, EventEnvelope};
-use ratatoskr_identifiers::{TenantRef, UserId};
+use ratatoskr_identifiers::{TenantRef, UserId, WireTimestamp};
 use ratatoskr_service_runtime::{Disposition, Incoming, Processor as _};
 use ratatoskr_social_contracts::{SocialSourceCaptured, SocialSourceUpdated};
 use ratatoskr_threads_archive::browser_capture_inbox::BrowserCaptureHandler;
@@ -32,6 +32,11 @@ fn at(second: u8) -> String {
     format!("2026-08-17T06:30:{second:02}Z")
 }
 
+/// The same second one day later, as a browser says whose clock runs ahead.
+fn ahead(second: u8) -> String {
+    format!("2026-08-18T06:30:{second:02}Z")
+}
+
 struct Archive {
     test: TestDatabase,
     owner: Uuid,
@@ -45,12 +50,19 @@ impl Archive {
         }
     }
 
+    /// A command that Platform issued at `second`, from a browser with the right clock.
     fn command(&self, second: u8, text: Option<&str>) -> CommandEnvelope {
+        self.command_by(second, &at(second), text)
+    }
+
+    /// A command that Platform issued at `second`, from a browser whose clock says `clock`.
+    fn command_by(&self, second: u8, clock: &str, text: Option<&str>) -> CommandEnvelope {
         let mut command = threads_command(Uuid::now_v7());
         command.tenant_id = Some(TenantRef::of_user(UserId(self.owner)));
+        command.issued_at = WireTimestamp::parse(&at(second)).expect("a wire time");
         command
             .payload
-            .insert("captured_at".to_owned(), at(second).into());
+            .insert("captured_at".to_owned(), clock.into());
         if let Some(text) = text {
             command.payload.insert("text".to_owned(), text.into());
         }
@@ -112,6 +124,15 @@ impl Archive {
 
     async fn last_fact(&self) -> Value {
         self.facts().await.pop().expect("a fact").1
+    }
+
+    /// The text that the read routes show for the one post of the owner.
+    async fn listed_text(&self) -> Option<String> {
+        let page = self.test.database.posts_page(self.owner, None, 10).await;
+        let [post] = &page.expect("the library reads").items[..] else {
+            panic!("one post");
+        };
+        post.excerpt.clone()
     }
 
     /// The status, the stage and the number of results of the reports of `operation`.
@@ -331,6 +352,35 @@ async fn an_older_text_is_history() {
 }
 
 #[tokio::test]
+async fn a_browser_clock_that_runs_ahead_hides_no_later_text() {
+    let archive = Archive::new().await;
+    archive
+        .deliver(&archive.command_by(1, &ahead(1), Some("First")))
+        .await;
+    assert_eq!(archive.last_fact().await["source"]["captured_at"], ahead(1));
+    let edited = archive.capture(2, Some("Edited")).await;
+
+    archive.assert_handed_over(edited, "Edited").await;
+    assert_eq!(archive.last_fact().await["source"]["captured_at"], at(2));
+    assert_eq!(archive.listed_text().await.as_deref(), Some("Edited"));
+    archive.drop().await;
+}
+
+/// The bus can deliver a command after a later one. The order in which Platform accepted them counts.
+#[tokio::test]
+async fn a_command_that_waited_in_the_bus_takes_no_text_back() {
+    let archive = Archive::new().await;
+    archive.capture(5, Some("Newer")).await;
+    let late = archive.command_by(1, &ahead(1), Some("Older"));
+    let late = archive.deliver(&late).await;
+
+    archive.assert_handed_over(late, "Newer").await;
+    assert_eq!(archive.last_fact().await["source"]["captured_at"], at(5));
+    assert_eq!(archive.listed_text().await.as_deref(), Some("Newer"));
+    archive.drop().await;
+}
+
+#[tokio::test]
 async fn a_capture_without_a_text_keeps_the_known_one_and_gets_its_analysis() {
     let archive = Archive::new().await;
     let digest = {
@@ -345,7 +395,7 @@ async fn a_capture_without_a_text_keeps_the_known_one_and_gets_its_analysis() {
     }
     let source = &archive.last_fact().await["source"];
     assert_eq!(source["content_digest"], digest);
-    // Knowledge orders by this time. A text of second 2 that comes later must still be newer.
+    // The time belongs to the text, not to the link that came later.
     assert_eq!(source["captured_at"], at(1));
     let between = archive.capture(2, Some("Between")).await;
     archive.assert_handed_over(between, "Between").await;
@@ -524,7 +574,9 @@ async fn a_deletion_ends_the_operation_of_a_fact_that_was_not_sent() {
     );
 
     // A fact that was sent is with Knowledge, which ends its operation.
-    let sent = archive.capture(2, Some("Words")).await;
+    let mut later = archive.command(2, Some("Words"));
+    later.issued_at = WireTimestamp::now(); // wall-clock: a command from after the removal above
+    let sent = archive.deliver(&later).await;
     sqlx::query("update threads_archive.outbox set published_at = now()")
         .execute(archive.test.database.pool())
         .await

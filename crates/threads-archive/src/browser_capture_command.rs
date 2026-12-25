@@ -289,8 +289,8 @@ impl BrowserCaptureCommand {
         self.captured_at
     }
 
-    /// When Platform issued the command. It orders the command against a removal, because
-    /// `captured_at` can be the clock of a browser.
+    /// When Platform issued the command. It orders the command against a removal, another capture
+    /// and a data export, because `captured_at` can be the clock of a browser.
     #[must_use]
     pub const fn issued_at(&self) -> DateTime<Utc> {
         self.issued_at

@@ -233,6 +233,7 @@ create table threads_archive.captures (
     note               text,
     post_text          text,
     captured_at        timestamptz not null,
+    accepted_at        timestamptz not null,
     created_at         timestamptz not null default now(),
     constraint captures_post_id_fkey foreign key (post_id)
         references threads_archive.posts (post_id),
@@ -257,6 +258,11 @@ comment on table threads_archive.captures is
     'Explicit user captures. original_url preserves the submitted URL text byte-for-byte beside the '
     'canonical permalink.';
 
+comment on column threads_archive.captures.captured_at is
+    'The time that the device of the user states. Its clock can be wrong, so it orders nothing.';
+comment on column threads_archive.captures.accepted_at is
+    'When Platform accepted the capture: the issued_at of its command. The newest one is current, '
+    'also when the bus delivers the commands in another order.';
 comment on column threads_archive.captures.post_text is
     'The text of the post as the browser of this owner showed it at captured_at. The device states '
     'it, not the provider, so it counts for this owner only. Null when the capture had none.';
@@ -264,11 +270,11 @@ comment on column threads_archive.captures.post_text is
 -- The captures of one post of one owner. The last part of a canonical URL is the post code, which
 -- is the provider identity of a captured post.
 create index captures_owner_post_idx
-    on threads_archive.captures (user_ref, split_part(canonical_url, '/', -1), captured_at desc);
+    on threads_archive.captures (user_ref, split_part(canonical_url, '/', -1), accepted_at desc);
 
 -- The texts among them, so that the newest one is found without a sort.
 create index captures_owner_text_idx
-    on threads_archive.captures (user_ref, split_part(canonical_url, '/', -1), captured_at desc)
+    on threads_archive.captures (user_ref, split_part(canonical_url, '/', -1), accepted_at desc)
     where post_text is not null;
 
 comment on constraint captures_acquisition_method_check on threads_archive.captures is

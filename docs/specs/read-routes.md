@@ -40,13 +40,13 @@ What a user can read from the archive: their captured, imported and own posts, a
 | `excerpt` | In a list: the first 280 characters of the text, or `null` |
 | `text` | In one post: the whole text, or `null` |
 | `relations` | In one post: always empty. No lane of this service records relations yet |
-| `collected_at` | The time of the capture, the receipt time of the export, or the time when the own post was first listed. The first of them stays |
+| `collected_at` | The time at which Platform accepted the capture, the receipt time of the export, or the time when the own post was first listed. The first of them stays |
 | `media` | Always empty. No lane of this service records media facts yet |
-| `acquisition` | `official_api` and `authoritative_platform_state` for an own post. Otherwise `method` and `saved_authority` of the newest capture, or `data_export` and `export_observation` without one, and `data_export_id`, the first export that named the post, or `null` |
-| `availability` | `available` with `observed_at`, the time when the official API gave the own post in its present form or, without one, the capture time of the newest text that the browser of the user showed. Otherwise `unknown` and `null` |
+| `acquisition` | `official_api` and `authoritative_platform_state` for an own post. Otherwise `method` and `saved_authority` of the capture that Platform accepted last, or `data_export` and `export_observation` without one, and `data_export_id`, the first export that named the post, or `null` |
+| `availability` | `available` with `observed_at`, the time when the official API gave the own post in its present form or, without one, the capture time of the current text that the browser of the user showed. The device states that time, so it can be wrong. Otherwise `unknown` and `null` |
 
 - `available` says that the post could be read at `observed_at`, and nothing about now. `unknown` is a post that nobody has shown: a saved link, or a post that only an export names. Nobody asks Threads whether a post still exists, and a post that a later listing does not name stays as it is, so no other state occurs.
-- `text` is the text of the official API for an own post, else the newer one of two: the text of the Data Export of the user, at [the time of that export](data-export-import.md#the-time-of-an-export), and the text with the newest capture time that the browser extension sent. A capture without a text never hides it. A post without any text says `null`, never an empty string.
+- `text` is the text of the official API for an own post, else the newer one of two: the text of the Data Export of the user, at [the time of that export](data-export-import.md#the-time-of-an-export), and the text of the browser extension that Platform accepted last, at the time of that acceptance. A capture without a text never hides it. A post without any text says `null`, never an empty string.
 - A text is plain text, not markup. A client escapes it before it shows it.
 - `saved_authority` is `explicit_user_capture`, `export_observation` or `authoritative_platform_state`. The last one says that the user published the post. None says that the post is in the native Saved list of Threads now. No member says so, because Threads offers no interface that reads that list.
 - One post is one item for a user, whether they captured it, imported it or published it, and however often. Nothing moves it.

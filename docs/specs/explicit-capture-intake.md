@@ -28,8 +28,12 @@ extension.
   nothing here does.
 - A capture keeps the submitted URL text byte for byte, next to the
   [canonical permalink](permalink-canonicalization.md).
+- Each capture has two times. The order comes from the `issued_at` of the command, the time at which Platform
+  accepted it. Among the captures of a post, the one with the latest is current, also when the bus delivers the
+  commands in another order. The capture ID decides between equal times.
 - The capture time is the `captured_at` of the command: the clock of the device that saved the post, and the
-  clock of Platform for a sent link. A replay never changes it.
+  clock of Platform for a sent link. A replay never changes it. The clock of a
+  device can be wrong, so this time is evidence and orders nothing.
 
 ## Text
 

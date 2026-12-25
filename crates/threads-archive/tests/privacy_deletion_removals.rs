@@ -33,9 +33,9 @@ async fn capture_with_source(pool: &PgPool, owner: Uuid, label: &str) -> (Uuid, 
     sqlx::query(
         "insert into threads_archive.captures \
          (capture_id, user_ref, post_id, idempotency_key, canonical_url, original_url, \
-          acquisition_method, saved_authority, client_source, captured_at) \
+          acquisition_method, saved_authority, client_source, captured_at, accepted_at) \
          values ($1, $2, $3, $4, $5, $5, 'share_extension', 'explicit_user_capture', \
-          'ios_share_extension', now())",
+          'ios_share_extension', now(), now())",
     )
     .bind(capture_id)
     .bind(owner)

@@ -400,8 +400,8 @@ impl<'a> CaptureStore<'a> {
         let inserted: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
             "insert into threads_archive.captures \
              (capture_id, user_ref, idempotency_key, canonical_url, original_url, \
-              acquisition_method, saved_authority, client_source, note, post_id, captured_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now()) \
+              acquisition_method, saved_authority, client_source, note, post_id, captured_at, accepted_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), now()) \
              on conflict (user_ref, idempotency_key) do nothing \
              returning capture_id, captured_at",
         )

@@ -169,14 +169,16 @@ pub(crate) struct OwnerEvidence {
     /// The time of the data export that gave the text, else of the newest one that named the post.
     pub(crate) exported_at: Option<DateTime<Utc>>,
     pub(crate) export_text: Option<String>,
-    /// The newest text that a browser of the owner showed, and its time.
+    /// The text that a browser of the owner showed, from the capture that Platform accepted last.
+    /// Its first time is the clock of the browser and orders nothing. The second is Platform's.
     pub(crate) shown_text: Option<String>,
     pub(crate) shown_at: Option<DateTime<Utc>>,
+    pub(crate) shown_accepted_at: Option<DateTime<Utc>>,
     /// When the official API gave the text of the own post, that text, and when it was published.
     pub(crate) official_at: Option<DateTime<Utc>>,
     pub(crate) official_text: Option<String>,
     pub(crate) published_at: Option<DateTime<Utc>>,
-    /// The method and the time of the newest capture.
+    /// The method and the time of the capture that Platform accepted last.
     pub(crate) saved_method: Option<String>,
     pub(crate) saved_at: Option<DateTime<Utc>>,
 }
@@ -188,6 +190,7 @@ from_row!(OwnerEvidence {
     export_text,
     shown_text,
     shown_at,
+    shown_accepted_at,
     official_at,
     official_text,
     published_at,
@@ -242,7 +245,7 @@ pub(crate) async fn insert_captured(
     sqlx::query(
         "insert into threads_archive.library_posts as known \
          (source_id, user_ref, provider_post_id, permalink, collected_at) \
-         select $1, user_ref, split_part(canonical_url, '/', -1), canonical_url, captured_at \
+         select $1, user_ref, split_part(canonical_url, '/', -1), canonical_url, accepted_at \
          from threads_archive.captures where capture_id = $2 \
          on conflict (user_ref, provider_post_id) do update set permalink = excluded.permalink \
          where split_part(known.permalink, '/', 4) = 't'",
@@ -315,19 +318,20 @@ pub(crate) async fn owner_evidence(
         "select p.source_id, p.permalink, p.exported_at, p.export_text, \
                 p.official_at, p.official_text, p.published_at, \
                 shown.post_text as shown_text, shown.captured_at as shown_at, \
+                shown.accepted_at as shown_accepted_at, \
                 saved.acquisition_method as saved_method, saved.captured_at as saved_at \
          from threads_archive.library_posts p \
          left join lateral ( \
-           select post_text, captured_at from threads_archive.captures \
+           select post_text, captured_at, accepted_at from threads_archive.captures \
            where user_ref = p.user_ref \
              and split_part(canonical_url, '/', -1) = p.provider_post_id \
              and post_text is not null \
-           order by captured_at desc, capture_id desc limit 1) shown on true \
+           order by accepted_at desc, capture_id desc limit 1) shown on true \
          left join lateral ( \
            select acquisition_method, captured_at from threads_archive.captures \
            where user_ref = p.user_ref \
              and split_part(canonical_url, '/', -1) = p.provider_post_id \
-           order by captured_at desc, capture_id desc limit 1) saved on true \
+           order by accepted_at desc, capture_id desc limit 1) saved on true \
          where p.user_ref = $1 and p.provider_post_id = $2 for update of p",
     )
     .bind(owner)
@@ -525,14 +529,14 @@ macro_rules! post_query {
                  from threads_archive.captures
                  where user_ref = p.user_ref
                    and split_part(canonical_url, '/', -1) = p.provider_post_id
-                 order by captured_at desc, capture_id desc limit 1) c on true
+                 order by accepted_at desc, capture_id desc limit 1) c on true
              left join lateral (
-                 select post_text, captured_at
+                 select post_text, captured_at, accepted_at
                  from threads_archive.captures
                  where user_ref = p.user_ref
                    and split_part(canonical_url, '/', -1) = p.provider_post_id
                    and post_text is not null
-                 order by captured_at desc, capture_id desc limit 1) shown on true ",
+                 order by accepted_at desc, capture_id desc limit 1) shown on true ",
             $rest
         )
     };
@@ -553,7 +557,7 @@ macro_rules! export_query {
 /// The coalesced bounds keep the row comparison an index condition on the first page too.
 pub const POSTS_PAGE_QUERY: &str = post_query!(
     "left(coalesce(p.official_text,
-                   case when shown.captured_at > p.exported_at then shown.post_text end,
+                   case when shown.accepted_at > p.exported_at then shown.post_text end,
                    p.export_text, shown.post_text), $5)",
     "where p.user_ref = $1
        and (p.collected_at, p.source_id)
@@ -610,7 +614,7 @@ impl Database {
     ) -> Result<Option<Post>, PersistenceError> {
         let row: Option<PostRow> = sqlx::query_as(post_query!(
             "coalesce(p.official_text,
-                      case when shown.captured_at > p.exported_at then shown.post_text end,
+                      case when shown.accepted_at > p.exported_at then shown.post_text end,
                       p.export_text, shown.post_text)",
             "where p.source_id = $1 and p.user_ref = $2"
         ))
