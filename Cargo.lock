@@ -2026,6 +2026,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "ratatoskr-error-contracts",
+ "ratatoskr-event-envelope",
  "ratatoskr-identifiers",
  "ratatoskr-service-runtime",
  "ratatoskr-social-contracts",

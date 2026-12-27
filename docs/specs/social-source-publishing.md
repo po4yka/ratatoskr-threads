@@ -10,7 +10,7 @@ result links back to the exact version that Knowledge analysed.
 - A capture publishes at once. An [own post](own-account-sync.md) that the official API listed and a post of a
   [Data Export](data-export-import.md#facts-in-portions) publish in small portions.
 - When an operation waits and a text is known, a fact is always published, also when nothing changed: Knowledge
-  ends the operation with the analysis that exists. Otherwise an unchanged state publishes nothing.
+  ends the operation with the analysis that exists. Otherwise an unchanged state publishes nothing, except for a [restatement](#restatement).
 - A state is unchanged when the last fact says the same about the post. The capture time and the raw reference
   do not count.
 - A post can go back to an earlier text. The digest of a revision is stored once for each source, and the
@@ -20,6 +20,29 @@ result links back to the exact version that Knowledge analysed.
   time in it.
 - A fact with a waiting operation carries `operation_id` and has the command as its cause. Every other fact has
   none, because [the service ends that operation itself](explicit-capture-intake.md#answer-to-a-command).
+
+## Restatement
+
+`POST /internal/library/restatements` on the product listener states one unchanged source again. Edge calls it on
+the same host when the owner brings a deleted item back to the library, after `POST /internal/library/returns` of Knowledge.
+Knowledge kept nothing of the item and only consumes the fact. The body is
+`{"owner": "<user id>", "family": "social", "source_id": "<social_source_id>"}`, and an unknown member is refused.
+
+| Answer | Meaning |
+|---|---|
+| `200` `{"state":"stated"}` | One `social.source.updated.v1` with the present snapshot is in the outbox |
+| `200` `{"state":"unavailable"}` | The post waits for its first portion, or nothing but an account that the owner [disconnected](official-oauth.md#commands) holds it |
+| `404` `threads.library.source_not_found` | The source is unknown, of another owner, or was removed. The three look the same |
+| `400` `threads.library.invalid_request` | The body, or the family |
+| `503` `threads.archive.unavailable` | The database failed. The caller tries again |
+
+- The fact is the ordinary one with a new event id. It names no operation and no cause. A link without a text goes out as
+  the `partial` snapshot that it always has.
+- A second call states the source a second time. No source and no revision changes, so the next observation publishes what
+  it would have published anyway.
+- An account that needs a new grant lets its posts go out, because the owner took nothing back. No request goes to Threads.
+- The route answers only a peer on this host. Any other peer gets the answer of an unknown route, and Edge does not proxy
+  the path.
 
 ## The snapshot
 
@@ -94,3 +117,5 @@ The library stores the link; no consumer in the service reads `knowledge.analysi
   `undeliverable_at`, and `threads_outbox_undeliverable` counts it.
 - A published row is deleted after 7 days, except a
   [removal without an acknowledgement](removal-acknowledgement.md#deletion-of-old-rows).
+
+Tests: `crates/threads-archive/tests/social_publishing.rs`, `services/threads-archive/tests/library_restatements.rs`.

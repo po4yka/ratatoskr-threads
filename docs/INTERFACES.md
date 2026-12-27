@@ -4,6 +4,9 @@
 
 Read routes for one user on the product listener: [`read-routes`](specs/read-routes.md).
 
+`POST /internal/library/restatements` on the same listener, with which Edge on the same host has one unchanged
+[source stated again](specs/social-source-publishing.md#restatement). No public path of Edge maps to it.
+
 The operator commands [`connect` and `disconnect`](specs/official-oauth.md#commands), explicit capture, Data Export import, optional publish/reply, privacy/delete, and operation commands. Platform delivers a Data Export to [`POST /v1/data-exports`](specs/data-export-import.md#receipt).
 
 ## Outbound

@@ -338,6 +338,10 @@ async fn each_listener_serves_only_its_own_routes() {
     let (status, body) = http_get(api, "/v1/threads/posts").expect("the product listener answers");
     assert_eq!(status, 401, "{body}");
     assert!(body.contains("threads.request.unauthenticated"), "{body}");
+    // The refusal of another method, not the unknown route that a peer beyond this host gets.
+    let (status, body) =
+        http_get(api, "/internal/library/restatements").expect("the product listener answers");
+    assert_eq!(status, 405, "{body}");
     for path in ["/metrics", "/health/ready", "/version"] {
         let (status, _) = http_get(api, path).expect("the product listener answers");
         assert_eq!(status, 404, "{path}");

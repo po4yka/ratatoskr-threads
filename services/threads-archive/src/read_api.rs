@@ -1,5 +1,5 @@
 //! The read routes below `/v1/threads`, which Edge proxies unchanged, and the refusals of every
-//! product route.
+//! product route. The router also carries the internal route of [`crate::restatements`].
 //!
 //! Edge authenticates the user and names them in `x-ratatoskr-user-id`. The listener is loopback
 //! only, so the header is trusted. Every answer is `no-store`, and every refusal is a contract
@@ -19,7 +19,7 @@ use ratatoskr_identifiers::SafeMessage;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::receipt;
+use crate::{receipt, restatements};
 use ratatoskr_threads_archive::data_export::DataExports;
 use ratatoskr_threads_archive::library::{DataExport, ListedPost, Page, PageKey, Post};
 use ratatoskr_threads_archive::{Database, PersistenceError};
@@ -37,7 +37,7 @@ type Parameters = Result<Query<Vec<(String, String)>>, QueryRejection>;
 type Identifier = Result<Path<Uuid>, PathRejection>;
 
 /// Builds the router of the product listener: the read routes, and the receipt of Data Exports when
-/// there is a place for their archives. Nothing else answers, also outside the prefix.
+/// there is a place for their archives. Nothing else answers a user, also outside the prefix.
 pub fn product_router(database: Database, exports: Option<DataExports>) -> Router {
     let receipt = exports.map_or_else(Router::new, receipt::router);
     Router::new()
@@ -49,6 +49,7 @@ pub fn product_router(database: Database, exports: Option<DataExports>) -> Route
             get(data_export),
         )
         .merge(receipt)
+        .merge(restatements::router())
         .fallback(async || Refusal::NoRoute)
         .method_not_allowed_fallback(async || Refusal::MethodNotAllowed)
         .layer(middleware::map_response(no_store))
@@ -197,6 +198,8 @@ pub(crate) enum Refusal {
     Invalid,
     NoPost,
     NoDataExport,
+    NoSource,
+    InvalidRestatement,
     NoRoute,
     MethodNotAllowed,
     /// The body of a delivery did not arrive.
@@ -239,6 +242,16 @@ impl Refusal {
                 StatusCode::NOT_FOUND,
                 "threads.data_export.not_found",
                 "The data export does not exist.",
+            ),
+            Self::NoSource => (
+                StatusCode::NOT_FOUND,
+                "threads.library.source_not_found",
+                "The source does not exist.",
+            ),
+            Self::InvalidRestatement => (
+                StatusCode::BAD_REQUEST,
+                "threads.library.invalid_request",
+                "The request to state a source again is not valid.",
             ),
             Self::NoRoute => (
                 StatusCode::NOT_FOUND,

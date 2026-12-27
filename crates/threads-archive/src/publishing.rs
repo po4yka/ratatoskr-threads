@@ -154,6 +154,25 @@ pub(crate) async fn publish(
     Ok(published)
 }
 
+/// Queues what the evidence of `owner` says about a published post once more. No revision is written,
+/// so the next observation is compared with the same one as before.
+pub(crate) async fn publish_again(
+    connection: &mut PgConnection,
+    owner: Uuid,
+    post_id: Uuid,
+) -> Result<(), PublishError> {
+    let source = build_snapshot(connection, owner, post_id, Cause::Post).await?;
+    let source_key = source_uuid(&source.social_source_id, post_id)?;
+    let fact = SocialSourceUpdated {
+        source,
+        operation_id: None,
+        extensions: Extensions::default(),
+    };
+    let envelope = fact_envelope(&fact, owner, source_key, post_id, Cause::Post, None)?;
+    outbox::enqueue(connection, &envelope).await?;
+    Ok(())
+}
+
 /// Publishes a listed post that waits for it, and takes it off the list in the same `transaction`.
 /// Returns `false` when no fact can carry the post.
 pub(crate) async fn publish_waiting(
