@@ -52,6 +52,8 @@ pub(crate) mod publishing;
 pub mod raw_objects;
 /// The state machine that keeps a removal fact until Knowledge acknowledges it.
 pub mod removal_acknowledgement;
+/// The present snapshot of one source, stated to Knowledge again on request.
+pub mod restatement;
 /// Structured logs and the Prometheus registry.
 pub mod telemetry;
 /// The client of the official Threads API.

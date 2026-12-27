@@ -17,7 +17,7 @@ What a user can read from the archive: their captured, imported and own posts, a
 | `GET /v1/threads/data-exports` | A list of data exports, newest `received_at` first | [data-exports.json](../examples/read-routes/data-exports.json) |
 | `GET /v1/threads/data-exports/{data_export_id}` | One data export | [data-export.json](../examples/read-routes/data-export.json) |
 
-- The listener also carries [the receipt of Data Exports](data-export-import.md#receipt), outside the prefix, so a client cannot reach it through the prefix. Nothing else answers. Another path is `404` and another method on a route is `405`.
+- The listener also carries [the receipt of Data Exports](data-export-import.md#receipt), outside the prefix, so a client cannot reach it through the prefix, and the internal route of a [restatement](social-source-publishing.md#restatement), for a caller on this host. Nothing else answers. Another path is `404` and another method on a route is `405`.
 - Every answer has `Cache-Control: no-store`.
 - A time is a contract `WireTimestamp`: RFC 3339 in UTC with `Z`.
 - Each example is the answer of the real handler to synthetic rows. A test fails when a file and the handler differ.

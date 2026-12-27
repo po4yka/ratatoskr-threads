@@ -612,8 +612,10 @@ async fn serve(
     render_metrics: impl Fn() -> String + Send + Sync + 'static,
     stop: CancellationToken,
 ) -> Result<(), BoxError> {
-    let serve_one = |listener, router| {
-        axum::serve(listener, router)
+    let serve_one = |listener, router: axum::Router| {
+        // A route of the product listener answers only callers on this host, so it needs the peer.
+        let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, service)
             .with_graceful_shutdown(stop.clone().cancelled_owned())
             .into_future()
     };
