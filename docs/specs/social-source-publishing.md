@@ -23,8 +23,9 @@ result links back to the exact version that Knowledge analysed.
 
 ## Restatement
 
-`POST /internal/library/restatements` on the product listener states one unchanged source again. Knowledge calls it after
-the owner brought a deleted item back to the library, because it kept nothing of that item. The body is
+`POST /internal/library/restatements` on the product listener states one unchanged source again. Edge calls it on
+the same host when the owner brings a deleted item back to the library, after `POST /internal/library/returns` of Knowledge.
+Knowledge kept nothing of the item and only consumes the fact. The body is
 `{"owner": "<user id>", "family": "social", "source_id": "<social_source_id>"}`, and an unknown member is refused.
 
 | Answer | Meaning |

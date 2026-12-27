@@ -46,8 +46,9 @@ impl Database {
         source_id: Uuid,
     ) -> Result<Restatement, RestatementError> {
         let mut transaction = self.pool().begin().await?;
-        // The account first, in the order of every other writer. The lock holds off its deletion
-        // and its disconnection until the fact is queued.
+        // The account first, in the order of every other writer. Only a disconnected account is
+        // locked, so it is neither deleted nor connected again until the transaction ends. A
+        // disconnection at the same time is not held off: the fact is then one from just before.
         let disconnected: Option<Uuid> = sqlx::query_scalar(
             "select account_id from threads_archive.accounts \
              where connection_status = 'disconnected' and account_id = ( \
